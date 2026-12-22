@@ -235,10 +235,14 @@ pub trait OutputLayout: crate::element::sealed::Sealed + core::fmt::Debug {
     #[doc(hidden)]
     const COL_MAJOR: bool;
 }
+// The layout markers have no values on purpose: they only ever name a layout in a
+// type, and an uninhabited type cannot be mistaken for a flag to pass around.
 /// Row-major output, `C[i,j] = c[i*n + j]` (the default).
+#[allow(clippy::empty_enums)]
 #[derive(Debug, Clone, Copy)]
 pub enum RowMajor {}
 /// Column-major output, `C[i,j] = c[i + j*m]`.
+#[allow(clippy::empty_enums)]
 #[derive(Debug, Clone, Copy)]
 pub enum ColMajor {}
 impl crate::element::sealed::Sealed for RowMajor {}
