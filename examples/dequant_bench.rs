@@ -18,8 +18,20 @@ fn best<F: FnMut()>(m: usize, n: usize, k: usize, mut f: F) -> f64 {
     2.0 * (m * n * k) as f64 / b / 1e12
 }
 
+/// Bring the clocks up before the first timed row, which is only a few
+/// milliseconds of work and otherwise reads well low (as in `bench`).
+fn warmup() {
+    let n = 1024;
+    let (a, b) = (vec![1i8; n * n], prepack_i8(&vec![2i8; n * n], n, n));
+    let (mut c, dq) = (vec![0.0f32; n * n], Dequant::new(0.001));
+    for _ in 0..300 {
+        matmul_i8_packed_dequant(&a, &b, &mut c, n, &dq);
+    }
+}
+
 fn main() {
     println!("{:?}\n", caps());
+    warmup();
     println!("  M     N    K    | i8->f32 deq(TOPS)  i16->f32 deq(TOPS)  [bias+gelu]");
     // Small shapes (m*n*k < 2^25) exercise the run_small path, which shares the
     // vectorized dequant store with run_streaming.
