@@ -16,6 +16,8 @@
 #include <type_traits>
 
 #include "epilogue.h"
+#include "gemv.h"
+#include "neon_act.h"
 #include "pack.h"
 #include "sme_tile.h"
 
@@ -46,48 +48,100 @@ static inline DequantOut out_at(DequantOut o, size_t i) {
     return {o.c + i, o.dq};
 }
 
-// Rows [r0, r1) of a dequantized super-tile, read from ZA tiles (ZL, ZH): i8's
-// tiles are the 16-lane lo and hi halves of a 32-wide row, i16's two 8-lane
-// tiles pack (uzp1) into one 16-lane row. Strided rows go through a buffer and
-// out cell by cell (no scatter store in streaming mode). The values arrive as
-// parameters, since the node walk may be an out-of-line call.
-template <class A, int ZL, int ZH, bool Strided>
-SME_INLINE void dq_rows(float *c, long dst_cs, long dst_rs, size_t m0, size_t n0, size_t r0,
-                        size_t r1, size_t nc, svbool_t plo, svbool_t phi, svfloat32_t sclo,
-                        svfloat32_t schi, const EpNode *nodes,
+// The GEMV kernels' (gemv.h) integer output, 16 columns at a time: one band of
+// i32, or two of i64.
+template <class A, class Out> struct IntRows {
+    using S = float;
+    using Acc = typename A::Acc;
+    static constexpr size_t kVecs = sizeof(Acc) / 4;
+    Out out;
+    long rs;
+    size_t n;
+    float alpha, beta; // unused, and the dequant scale
+
+    IntRows(RawOut<Acc> o, long rs_, size_t n_) : out(o), rs(rs_), n(n_), alpha(0), beta(1) {}
+    IntRows(DequantOut o, long rs_, size_t n_)
+        : out(o), rs(rs_), n(n_), alpha(0), beta(o.dq->scale) {}
+
+    SME_INLINE bool scales() const __arm_streaming { return std::is_same_v<Out, DequantOut>; }
+
+    SME_INLINE void put(size_t r, size_t n0, svfloat32_t vb, svfloat32_t v) const __arm_streaming {
+        const ep_dq_f32 *dq = out.dq;
+        svbool_t p32 = svptrue_b32(), pst = svwhilelt_b32((uint64_t)n0, (uint64_t)n);
+        v = svmul_x(p32, v, dq->scale_n ? svld1(pst, dq->scale_n + n0) : vb);
+        ep_store_row<false, EpRowF32One>(p32, pst, pst, out.c + (long)r * rs + n0, v, vb, vb, 0,
+                                         dq->nodes, dq->n_nodes, r, n0);
+    }
+    SME_INLINE void store(size_t r, size_t n0, svfloat32_t, svfloat32_t vb, svint32_t acc) const
+        __arm_streaming {
+        if constexpr (std::is_same_v<Out, DequantOut>)
+            put(r, n0, vb, svcvt_f32_x(svptrue_b32(), acc));
+        else
+            svst1(svwhilelt_b32((uint64_t)n0, (uint64_t)n), out.c + (long)r * rs + n0, acc);
+    }
+    SME_INLINE void store(size_t r, size_t n0, svfloat32_t, svfloat32_t vb, svint64_t lo,
+                          svint64_t hi) const __arm_streaming {
+        if constexpr (std::is_same_v<Out, DequantOut>) {
+            // i64 -> f32 may lose precision past the 24-bit mantissa.
+            svbool_t p64 = svptrue_b64();
+            put(r, n0, vb, svuzp1(svcvt_f32_x(p64, lo), svcvt_f32_x(p64, hi)));
+        } else {
+            int64_t *rp = out.c + (long)r * rs + n0;
+            svst1(svwhilelt_b64((uint64_t)n0, (uint64_t)n), rp, lo);
+            if (n - n0 > 8) svst1(svwhilelt_b64((uint64_t)n0 + 8, (uint64_t)n), rp + 8, hi);
+        }
+    }
+};
+
+// C(f32) = nodes(scale * acc) over an m x n output through kernel(DequantOut), a
+// trailing gelu/silu/sigmoid/tanh as a NEON pass after it (neon_act.h).
+template <class Kernel>
+static int run_dequant(float *c, size_t m, size_t n, long rs, long cs, ep_dq_f32 dq,
+                       Kernel kernel) {
+    return na_run(c, m, n, rs, cs, &dq,
+                  [&](const ep_dq_f32 *kdq) { return kernel(DequantOut{c, kdq}); });
+}
+
+// Row s of tile Z as f32. i64 may lose precision past the 24-bit mantissa, and
+// leaves its 8 lanes in the even elements.
+template <int Z, class Acc>
+SME_INLINE svfloat32_t dq_slice(uint32_t s) __arm_streaming __arm_in("za") {
+    return svcvt_f32_x(ptrue<sizeof(Acc)>(), za_row<Z, Acc>(s));
+}
+
+// Rows [r0, r1) of a dequantized super-tile into rows rs apart at c, its cell
+// (m0, n0), through the node-major epilogue store. ZL and ZH hold them from slice 0:
+// for i8 the 16-lane halves of a 32-wide row, or with ZH == ZL a C of one 16-column
+// band; for i16 two 8-lane tiles that pack into one vector.
+template <class A, int ZL, int ZH>
+SME_INLINE void dq_rows(float *c, long rs, size_t m0, size_t n0, size_t r0, size_t r1, svbool_t plo,
+                        svbool_t phi, svfloat32_t sclo, svfloat32_t schi, const EpNode *nodes,
                         uint32_t n_nodes) __arm_streaming __arm_in("za") {
     using Acc = typename A::Acc;
     svbool_t p32 = svptrue_b32();
-    for (size_t r = r0; r < r1; r++) {
-        uint32_t s = (uint32_t)(r - r0);
-        float row[32];
-        float *rp = Strided ? row : c + (long)(m0 + r) * dst_rs + (long)n0;
-        if constexpr (sizeof(Acc) == 4) {
-            svfloat32_t lo = svmul_x(p32, svcvt_f32_x(p32, za_row<ZL, Acc>(s)), sclo);
-            lo = ep_apply_nodes_f32(p32, plo, lo, nodes, n_nodes, 1, m0 + r, n0, m0);
-            svst1(plo, rp, lo);
-            if (nc > 16) {
-                svfloat32_t hi = svmul_x(p32, svcvt_f32_x(p32, za_row<ZH, Acc>(s)), schi);
-                hi = ep_apply_nodes_f32(p32, phi, hi, nodes, n_nodes, 1, m0 + r, n0 + 16, m0);
-                svst1(phi, rp + 16, hi);
-            }
-        } else {
-            // i64 -> f32 may lose precision past the 24-bit mantissa.
-            svbool_t p64 = svptrue_b64();
-            svfloat32_t lo = svcvt_f32_x(p64, za_row<ZL, Acc>(s));
-            svfloat32_t hi = svcvt_f32_x(p64, za_row<ZH, Acc>(s));
-            svfloat32_t v = svmul_x(p32, svuzp1(lo, hi), sclo);
-            v = ep_apply_nodes_f32(p32, plo, v, nodes, n_nodes, 1, m0 + r, n0, m0);
-            svst1(plo, rp, v);
-        }
-        if constexpr (Strided)
-            for (size_t j = 0; j < nc; j++)
-                c[(long)(m0 + r) * dst_rs + (long)(n0 + j) * dst_cs] = row[j];
+    if constexpr (sizeof(Acc) == 4 && ZL != ZH) {
+        ep_store_rowmajor<false>(
+            p32, plo, phi, c, rs,
+            [&] [[gnu::always_inline]] (uint32_t s) __arm_streaming __arm_in("za") {
+                return svcreate2(svmul_x(p32, dq_slice<ZL, Acc>(s), sclo),
+                                 svmul_x(p32, dq_slice<ZH, Acc>(s), schi));
+            },
+            r0, r1, sclo, sclo, 0, nodes, n_nodes, m0, n0);
+    } else {
+        ep_store_rowmajor<false, EpRowF32One>(
+            p32, plo, plo, c, rs,
+            [&] [[gnu::always_inline]] (uint32_t s) __arm_streaming __arm_in("za") {
+                svfloat32_t v = dq_slice<ZL, Acc>(s);
+                if constexpr (sizeof(Acc) == 8) v = svuzp1(v, dq_slice<ZH, Acc>(s));
+                return svmul_x(p32, v, sclo);
+            },
+            r0, r1, sclo, sclo, 0, nodes, n_nodes, m0, n0);
     }
 }
 
-// The dequant store of one super-tile: scale (per-tensor splat or per-N
-// vector), op-graph and f32 store, vectorized whatever C's layout.
+// The dequant store of one super-tile: scale (per-tensor splat or per-N vector),
+// op-graph and f32 store. A strided C has no scatter store in streaming mode, so its
+// tile is stored densely first and copied out cell by cell.
 template <class A, bool RowMajor>
 SME_INLINE void dq_store(float *c, long dst_cs, long dst_rs, size_t m0, size_t n0, size_t mr,
                          size_t nc, const ep_dq_f32 *dq) __arm_streaming __arm_in("za") {
@@ -98,20 +152,17 @@ SME_INLINE void dq_store(float *c, long dst_cs, long dst_rs, size_t m0, size_t n
     svbool_t phi = svwhilelt_b32((uint64_t)0, (uint64_t)nhi);
     svfloat32_t sclo = dq->scale_n ? svld1(plo, dq->scale_n + n0) : svdup_n_f32(dq->scale);
     svfloat32_t schi = dq->scale_n && nhi ? svld1(phi, dq->scale_n + n0 + 16) : sclo;
-    size_t mr_lo = mr < W ? mr : W;
-    const EpNode *nodes = dq->nodes;
-    uint32_t n_nodes = dq->n_nodes;
-    if (RowMajor || dst_cs == 1) {
-        dq_rows<A, 0, 1, false>(c, dst_cs, dst_rs, m0, n0, 0, mr_lo, nc, plo, phi, sclo, schi,
-                                nodes, n_nodes);
-        dq_rows<A, 2, 3, false>(c, dst_cs, dst_rs, m0, n0, W, mr, nc, plo, phi, sclo, schi, nodes,
-                                n_nodes);
-    } else {
-        dq_rows<A, 0, 1, true>(c, dst_cs, dst_rs, m0, n0, 0, mr_lo, nc, plo, phi, sclo, schi, nodes,
-                               n_nodes);
-        dq_rows<A, 2, 3, true>(c, dst_cs, dst_rs, m0, n0, W, mr, nc, plo, phi, sclo, schi, nodes,
-                               n_nodes);
-    }
+    bool dense = RowMajor || dst_cs == 1;
+    float tile[RowMajor ? 1 : 2 * W * 32];
+    float *cell = c + (long)m0 * dst_rs + (long)n0 * dst_cs, *out = dense ? cell : tile;
+    long rs = dense ? dst_rs : 32;
+    dq_rows<A, 0, 1>(out, rs, m0, n0, 0, mr < W ? mr : W, plo, phi, sclo, schi, dq->nodes,
+                     dq->n_nodes);
+    dq_rows<A, 2, 3>(out, rs, m0, n0, W, mr, plo, phi, sclo, schi, dq->nodes, dq->n_nodes);
+    if (!dense)
+        for (size_t r = 0; r < mr; r++)
+            for (size_t j = 0; j < nc; j++)
+                cell[(long)r * dst_rs + (long)j * dst_cs] = tile[r * 32 + j];
 }
 
 template <class A, bool RowMajor = false>

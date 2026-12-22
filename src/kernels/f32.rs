@@ -290,7 +290,7 @@ pub fn matmul_f32_packed(a: &[f32], packed: &Packed<f32>, c: &mut [f32], m: usiz
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if packed.sme {
-        let _busy = crate::warm::busy("gemm_sme_f32_packb", 0, n, k);
+        let _busy = crate::warm::busy("gemm_sme_f32_run_packed", m, n, k);
         // SAFETY: `packed.data` was produced by `gemm_sme_f32_packb` for these
         // (n, k); a / c are row-major m*k / m*n.
         let rc = unsafe {

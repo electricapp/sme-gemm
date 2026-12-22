@@ -43,6 +43,7 @@ macro_rules! batched_ep_impl {
                         .expect("epilogue op-graph exceeds u32 nodes"),
                     nodes: fnodes.as_ptr(),
                 };
+                let _busy = $crate::warm::busy(stringify!($run), m, n, k);
                 // SAFETY: contiguous row-major batches of `count` items, item
                 // strides m*k / k*n / m*n; the kernel reads a/b and writes c in
                 // bounds. The shared node array (and its operand slices) outlive
@@ -141,6 +142,7 @@ macro_rules! packed_ep_impl {
                 } else {
                     core::ptr::null()
                 };
+                let _busy = $crate::warm::busy(stringify!($run), m, n, k);
                 // SAFETY: data packed for (n,k); a is row-major m*k; c strides
                 // describe the chosen layout; desc.bias (if set) has n readable.
                 let rc = unsafe {

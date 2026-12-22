@@ -229,6 +229,7 @@ fn nan_accumulator_operands(m: usize, n: usize, k: usize) -> (Vec<f32>, Vec<f32>
     (a, b)
 }
 
+mod activations;
 mod attention;
 mod basic;
 mod batched;

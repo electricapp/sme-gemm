@@ -5,7 +5,7 @@
 //
 // Interpreting the op-graph per output slice pays a full dispatch on EVERY row
 // or column -- for a wide output that is n_nodes*n_slices interpreted dispatches
-// plus an out-of-line call per slice (the activation rationals bloat the body
+// plus an out-of-line call per slice (the activations bloat the body
 // past the inliner), and the call, made with ZA live, sets up a lazy save each
 // time. The op-graph is built once per GEMM and is tiny, so that dispatch is
 // loop-invariant across the slices of a tile.
@@ -19,7 +19,7 @@
 // the bare store is the op math. Slice s of the block is tile slice s0 + s; the
 // tile starts at output row m0, column n0.
 //
-// A slice computes as one vector (f16) or as two halves: f32 and f64, whose
+// A slice computes as one vector (f16, dequantized f32) or as two halves: f32 and f64, whose
 // slices span two ZA tiles, and bf16, which widens its 32 lanes into two f32
 // halves, runs the graph in f32 and rounds once at the store. pm is the
 // element-size predicate the kernel holds; pl / ph are the predicates of the lo
@@ -32,9 +32,11 @@
 
 #include "sme_tile.h"
 
-// x / d for a splat divisor: a multiply by the reciprocal when it is finite,
-// else the true divide (d is 0, or so small that 1/d overflows C). W is the
-// scalar type the reciprocal is formed in.
+// x / d for a splat divisor (a *_SCALAR node, or ROW/COL in its broadcast
+// orientation). SVE has no divide by a scalar, so multiply by 1/d (~1 ULP) when it is
+// finite, else the true divide: d is 0, or so small that 1/d overflows C while x/d
+// need not, which ordinary f16 numbers reach (|d| below ~1.53e-5). W is the scalar
+// type the reciprocal is formed in.
 template <class C, class W>
 SME_INLINE Vec<C> ep_div_splat(svbool_t p, Vec<C> x, W d) __arm_streaming {
     C r = (C)((W)1 / d);
@@ -82,14 +84,14 @@ SME_INLINE EpColGraph::Maybe EpColGraph::of(const EpNode *nodes,
     return Maybe(EpColGraph(nodes, n_nodes));
 }
 
-// RELU and NONE in line; the rational kinds call the dtype's out-of-line
+// RELU and NONE in line; the other kinds call the dtype's out-of-line
 // evaluator. Calls with ZA live pay a lazy save each, so the common kinds
 // must not be calls.
-template <class C, class W, class R>
-SME_INLINE Vec<C> ep_act(svbool_t p, Vec<C> x, int kind, W alpha, R rational) __arm_streaming {
+template <class C, class W, class F>
+SME_INLINE Vec<C> ep_act(svbool_t p, Vec<C> x, int kind, W alpha, F call) __arm_streaming {
     if (kind == EP_ACT_RELU) return svmaxnm_x(p, x, (C)0);
     if (kind == EP_ACT_NONE) return x;
-    return rational(p, x, kind, alpha);
+    return call(p, x, kind, alpha);
 }
 
 // What differs per stored element type. C computes, In is one slice as the
@@ -110,7 +112,7 @@ template <> struct EpRow<ep_f16> {
     static SME_INLINE svfloat16_t splat(const ep_f16 *q) __arm_streaming { return svdup_n_f16(*q); }
     static SME_INLINE svfloat16_t act(svbool_t p, svfloat16_t x, int kind,
                                       float alpha) __arm_streaming {
-        return ep_act<ep_f16>(p, x, kind, alpha, ep_act_rational_f16);
+        return ep_act<ep_f16>(p, x, kind, alpha, ep_act_call_f16);
     }
 };
 // bf16 accumulates in bf16 but runs the graph in f32, operands widened too:
@@ -142,7 +144,7 @@ template <> struct EpRow<ep_bf16> {
     }
     static SME_INLINE svfloat32_t act(svbool_t p, svfloat32_t x, int kind,
                                       float alpha) __arm_streaming {
-        return ep_act<float>(p, x, kind, alpha, ep_act_rational_f32);
+        return ep_act<float>(p, x, kind, alpha, ep_act_call_f32);
     }
     // Round two halves back to one slice (nearest-even): the conversion
     // fills the even lanes, and uzp1 inverts the split.
@@ -167,21 +169,40 @@ template <class T, int Hi> struct EpRowWide {
     static SME_INLINE Vec<T> splat(const T *q) __arm_streaming { return Sve<T>::dup(*q); }
     static SME_INLINE Vec<T> act(svbool_t p, Vec<T> x, int kind, T alpha) __arm_streaming {
         if constexpr (sizeof(T) == 4)
-            return ep_act<T>(p, x, kind, alpha, ep_act_rational_f32);
+            return ep_act<T>(p, x, kind, alpha, ep_act_call_f32);
         else
-            return ep_act<T>(p, x, kind, alpha, ep_act_rational_f64);
+            return ep_act<T>(p, x, kind, alpha, ep_act_call_f64);
     }
 };
 template <> struct EpRow<float> : EpRowWide<float, 16> {};
 template <> struct EpRow<double> : EpRowWide<double, 8> {};
+// An f32 slice of one vector: the integer kernels' dequantized rows, where 16
+// columns are one i32 tile or two i64 tiles.
+struct EpRowF32One {
+    using C = float;
+    using W = float;
+    using In = svfloat32_t;
+    static constexpr int kHalves = 1, kHi = 0;
+    static SME_INLINE svbool_t pred(svbool_t pm) __arm_streaming { return pm; }
+    static SME_INLINE svfloat32_t half(In x, int) __arm_streaming { return x; }
+    static SME_INLINE svfloat32_t ld(svbool_t pl, svbool_t, const float *q, int,
+                                     size_t) __arm_streaming {
+        return svld1(pl, q);
+    }
+    static SME_INLINE svfloat32_t splat(const float *q) __arm_streaming { return svdup_n_f32(*q); }
+    static SME_INLINE svfloat32_t act(svbool_t p, svfloat32_t x, int kind,
+                                      float alpha) __arm_streaming {
+        return ep_act<float>(p, x, kind, alpha, ep_act_call_f32);
+    }
+};
+// The row type a store runs with: the one named, or the element type's own.
+template <class E, class R> using EpRowOf = std::conditional_t<std::is_void_v<R>, EpRow<E>, R>;
 
-template <class E, bool Cols, bool Scale>
+template <class E, bool Cols, bool Scale, class G>
 SME_INLINE void ep_block(svbool_t pm, svbool_t pl, svbool_t ph, E *dst, long stride, size_t hoff,
-                         typename EpRow<E>::In x0, typename EpRow<E>::In x1,
-                         typename EpRow<E>::In x2, typename EpRow<E>::In x3, size_t nr, Vec<E> vb,
-                         Vec<E> va, int read_dst, const EpNode *nodes, uint32_t n_nodes, size_t m0,
-                         size_t s0, size_t n0) __arm_streaming {
-    using G = EpRow<E>;
+                         typename G::In x0, typename G::In x1, typename G::In x2, typename G::In x3,
+                         size_t nr, Vec<E> vb, Vec<E> va, int read_dst, const EpNode *nodes,
+                         uint32_t n_nodes, size_t m0, size_t s0, size_t n0) __arm_streaming {
     using C = typename G::C;
     using W = typename G::W;
     using V = Vec<C>;
@@ -419,40 +440,41 @@ SME_INLINE void ep_block(svbool_t pm, svbool_t pl, svbool_t ph, E *dst, long str
 // or one already in registers. Scale applies beta (vb) first; a caller that
 // knows beta is 1 drops it, since every vector op on a slice costs and a runtime
 // test of it perturbs the store's code.
-template <class E, bool Cols, bool Scale, class RD>
+template <class E, bool Cols, bool Scale, class G, class RD>
 SME_INLINE void ep_store_slices(svbool_t pm, svbool_t pl, svbool_t ph, E *dst, long stride,
                                 size_t hoff, RD &&rd, size_t lo, size_t hi, Vec<E> vb, Vec<E> va,
                                 int read_dst, const EpNode *nodes, uint32_t n_nodes, size_t m0,
                                 size_t n0) __arm_streaming __arm_in("za") {
     size_t n = hi > lo ? hi - lo : 0, s = 0;
     for (; s + 4 <= n; s += 4)
-        ep_block<E, Cols, Scale>(pm, pl, ph, dst, stride, hoff, rd((uint32_t)(s + 0)),
-                                 rd((uint32_t)(s + 1)), rd((uint32_t)(s + 2)),
-                                 rd((uint32_t)(s + 3)), 4, vb, va, read_dst, nodes, n_nodes, m0,
-                                 lo + s, n0);
+        ep_block<E, Cols, Scale, G>(pm, pl, ph, dst, stride, hoff, rd((uint32_t)(s + 0)),
+                                    rd((uint32_t)(s + 1)), rd((uint32_t)(s + 2)),
+                                    rd((uint32_t)(s + 3)), 4, vb, va, read_dst, nodes, n_nodes, m0,
+                                    lo + s, n0);
     if (s < n) {
         size_t nr = n - s;
         // Implied by the loop exit, but stated, the compiler drops the tail
         // block's fourth slice (about 500 instructions of run_streaming).
         __builtin_assume(nr < 4);
-        typename EpRow<E>::In x0 = rd((uint32_t)(s + 0));
-        typename EpRow<E>::In x1 = nr > 1 ? rd((uint32_t)(s + 1)) : x0;
-        typename EpRow<E>::In x2 = nr > 2 ? rd((uint32_t)(s + 2)) : x0;
-        ep_block<E, Cols, Scale>(pm, pl, ph, dst, stride, hoff, x0, x1, x2, x0, nr, vb, va,
-                                 read_dst, nodes, n_nodes, m0, lo + s, n0);
+        typename G::In x0 = rd((uint32_t)(s + 0));
+        typename G::In x1 = nr > 1 ? rd((uint32_t)(s + 1)) : x0;
+        typename G::In x2 = nr > 2 ? rd((uint32_t)(s + 2)) : x0;
+        ep_block<E, Cols, Scale, G>(pm, pl, ph, dst, stride, hoff, x0, x1, x2, x0, nr, vb, va,
+                                    read_dst, nodes, n_nodes, m0, lo + s, n0);
     }
 }
 
 // Tile rows [lo, hi) of row-major C at dst (tile row r at dst + r*row_stride);
 // pl / ph are the N predicates of the row's halves. i_base is the tile's first
 // output row.
-template <bool Scale = true, class E, class RD>
+template <bool Scale = true, class R = void, class E, class RD>
 SME_INLINE void ep_store_rowmajor(svbool_t pm, svbool_t pl, svbool_t ph, E *dst, long row_stride,
                                   RD &&rd, size_t lo, size_t hi, Vec<E> vb, Vec<E> va, int read_dst,
                                   const EpNode *nodes, uint32_t n_nodes, size_t i_base,
                                   size_t n0) __arm_streaming __arm_in("za") {
-    ep_store_slices<E, false, Scale>(pm, pl, ph, dst, row_stride, EpRow<E>::kHi, rd, lo, hi, vb, va,
-                                     read_dst, nodes, n_nodes, i_base, n0);
+    using G = EpRowOf<E, R>;
+    ep_store_slices<E, false, Scale, G>(pm, pl, ph, dst, row_stride, G::kHi, rd, lo, hi, vb, va,
+                                        read_dst, nodes, n_nodes, i_base, n0);
 }
 
 // Tile columns [lo, hi) of col-major C at dst (tile column c at dst +
@@ -464,17 +486,19 @@ SME_INLINE void ep_store_colmajor(svbool_t pm, svbool_t pl, svbool_t ph, E *dst,
                                   size_t hoff, RD &&rd, size_t lo, size_t hi, Vec<E> vb, Vec<E> va,
                                   int read_dst, EpColGraph g, size_t m0,
                                   size_t n0) __arm_streaming __arm_in("za") {
-    ep_store_slices<E, true, Scale>(pm, pl, ph, dst, col_stride, hoff, rd, lo, hi, vb, va, read_dst,
-                                    g.nodes(), g.size(), m0, n0);
+    ep_store_slices<E, true, Scale, EpRow<E>>(pm, pl, ph, dst, col_stride, hoff, rd, lo, hi, vb, va,
+                                              read_dst, g.nodes(), g.size(), m0, n0);
 }
 
 // One row already in registers (a GEMV output row).
-template <bool Scale = true, class E>
-SME_INLINE void ep_store_row(svbool_t pm, svbool_t pl, svbool_t ph, E *dst, typename EpRow<E>::In x,
-                             Vec<E> vb, Vec<E> va, int read_dst, const EpNode *nodes,
-                             uint32_t n_nodes, size_t i_base, size_t n0) __arm_streaming {
-    ep_block<E, false, Scale>(pm, pl, ph, dst, 0, EpRow<E>::kHi, x, x, x, x, 1, vb, va, read_dst,
-                              nodes, n_nodes, i_base, 0, n0);
+template <bool Scale = true, class R = void, class E>
+SME_INLINE void ep_store_row(svbool_t pm, svbool_t pl, svbool_t ph, E *dst,
+                             typename EpRowOf<E, R>::In x, Vec<E> vb, Vec<E> va, int read_dst,
+                             const EpNode *nodes, uint32_t n_nodes, size_t i_base,
+                             size_t n0) __arm_streaming {
+    using G = EpRowOf<E, R>;
+    ep_block<E, false, Scale, G>(pm, pl, ph, dst, 0, G::kHi, x, x, x, x, 1, vb, va, read_dst, nodes,
+                                 n_nodes, i_base, 0, n0);
 }
 
 #endif // SME_GEMM_EPILOGUE_TILE_H

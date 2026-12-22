@@ -96,15 +96,6 @@ static void q2_quant(int8_t *a8, float *as, const f16 *a, size_t m, size_t k, si
     }
 }
 
-// The unit's first read of a line the core just stored waits on that core;
-// loading A up front, four vectors at a time with no result used, overlaps
-// those waits (as Q4_TOUCH in gemm_f16f16_q4.h).
-#define Q2_TOUCH(p, bytes)                                                                         \
-    for (uint64_t o_ = 0; o_ < (uint64_t)(bytes); o_ += 4 * svcntb())                              \
-    __asm__ volatile("whilelt pn8.b, %0, %1, vlx4\n\tld1b {z0.b-z3.b}, pn8/z, [%2, %0]" ::"r"(o_), \
-                     "r"((uint64_t)(bytes)), "r"(p)                                                \
-                     : "z0", "z1", "z2", "z3", "p8", "memory")
-
 typedef struct {
     f16 *dst;
     const int8_t *a8;
@@ -315,7 +306,7 @@ __arm_locally_streaming __arm_new("za", "zt0") static void run_q2_gemv(const q2_
     svfloat16_t vb = svdup_n_f16((f16)1.0f);
     svfloat16_t va = svdup_n_f16((f16)0.0f);
     svldr_zt(0, c->lut);
-    Q2_TOUCH(a8 + r0 * kp, rows * kp);
+    sme_touch(a8 + r0 * kp, rows * kp);
     size_t cap = q2_cap(rows), nbands = b_hi - b_lo;
     size_t passes = (nbands + cap - 1) / cap, per = (nbands + passes - 1) / passes;
     for (size_t b0 = b_lo; b0 < b_hi; b0 += per) {
@@ -408,22 +399,16 @@ static int q2_core(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *
 int gemm_sme_f16_q2(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *lhs,
                     const uint8_t *codes, const uint16_t *scales, const int8_t *codebook,
                     size_t block, const ep_desc16 *ep) {
-    ep_desc16 rest;
-    uint32_t act = na_split(ep, &rest);
-    const ep_desc16 *kep = na_kernel_ep(ep, act, &rest);
-    int rc = q2_core(m, n, k, dst, lhs, codes, scales, 2, codebook, block, kep);
-    if (rc == 0 && act) na_post_f16(dst, m, n, (long)n, 1, act);
-    return rc;
+    return na_run((__fp16 *)dst, m, n, (long)n, 1, ep, [&](const ep_desc16 *kep) {
+        return q2_core(m, n, k, dst, lhs, codes, scales, 2, codebook, block, kep);
+    });
 }
 
 // The 1-bit GEMM: weights scale * (+1 or -1), signs packed as above.
 int gemm_sme_f16_q1(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *lhs,
                     const uint8_t *signs, const uint16_t *scales, size_t block,
                     const ep_desc16 *ep) {
-    ep_desc16 rest;
-    uint32_t act = na_split(ep, &rest);
-    const ep_desc16 *kep = na_kernel_ep(ep, act, &rest);
-    int rc = q2_core(m, n, k, dst, lhs, signs, scales, 1, NULL, block, kep);
-    if (rc == 0 && act) na_post_f16(dst, m, n, (long)n, 1, act);
-    return rc;
+    return na_run((__fp16 *)dst, m, n, (long)n, 1, ep, [&](const ep_desc16 *kep) {
+        return q2_core(m, n, k, dst, lhs, signs, scales, 1, NULL, block, kep);
+    });
 }

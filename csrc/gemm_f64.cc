@@ -38,89 +38,19 @@ static size_t f64_workers(size_t chunks) {
     return w > SME_F64_MAX_WORKERS ? SME_F64_MAX_WORKERS : w;
 }
 
-// m == 1: SME2 multi-vector FMLA into ZA vector groups instead of MOPA; see
-// run_gemv in gemm_half.h. 8-column bands, two per 16-wide tile; `abc` is
-// [k][8] broadcast A. Past one row the 8x8 MOPA is cheaper.
-__arm_locally_streaming __arm_new("za") static void run_gemv(double *dst, const double *abc,
-                                                             const double *b_pack, size_t n,
-                                                             size_t k, size_t nt_lo, size_t nt_hi,
-                                                             double alpha, double beta,
-                                                             int read_dst, const ep_desc_f64 *ep) {
-    svbool_t p64 = svptrue_b64();
-    svcount_t pn = svptrue_c64();
-    const svfloat64_t va = svdup_n_f64(alpha);
-    const svfloat64_t vb = svdup_n_f64(beta);
-    int has_ep = ep && ep->n_nodes > 0;
-    int pure = (beta == 1.0 && !read_dst && !has_ep);
-    const EpNode *nodes = has_ep ? ep->nodes : NULL;
-    uint32_t n_nodes = has_ep ? ep->n_nodes : 0;
-    size_t per_band = ep_cmul(k, 8);
-    size_t kfull = k & ~(size_t)3;
-    svcount_t pt = svwhilelt_c64((uint64_t)0, (uint64_t)((k - kfull) * 8), 4);
-    for (size_t nt = nt_lo; nt < nt_hi; nt += 2) {
-        size_t T = nt_hi - nt < 2 ? 2 : 4; // bands
-        const double *b = b_pack + 2 * nt * per_band;
-        svzero_za();
-        if (T == 4) {
-            for (size_t d = 0; d < kfull; d += 4) {
-                svfloat64x4_t A = svld1_f64_x4(pn, abc + d * 8);
-                svmla_za64_f64_vg1x4(0, svld1_f64_x4(pn, b + d * 8), A);
-                svmla_za64_f64_vg1x4(1, svld1_f64_x4(pn, b + per_band + d * 8), A);
-                svmla_za64_f64_vg1x4(2, svld1_f64_x4(pn, b + 2 * per_band + d * 8), A);
-                svmla_za64_f64_vg1x4(3, svld1_f64_x4(pn, b + 3 * per_band + d * 8), A);
-            }
-        } else {
-            for (size_t t = 0; t < T; t++)
-                for (size_t d = 0; d < kfull; d += 4)
-                    svmla_za64_f64_vg1x4((uint32_t)t, svld1_f64_x4(pn, b + t * per_band + d * 8),
-                                         svld1_f64_x4(pn, abc + d * 8));
-        }
-        if (kfull < k) {
-            svfloat64x4_t A = svld1_f64_x4(pt, abc + kfull * 8);
-            for (size_t t = 0; t < T; t++)
-                svmla_za64_f64_vg1x4((uint32_t)t, svld1_f64_x4(pt, b + t * per_band + kfull * 8), A);
-        }
-        for (size_t t = 0; t < T; t += 2) {
-            size_t n0 = (nt + t / 2) * 16;
-            size_t nc = n - n0 < 16 ? n - n0 : 16;
-            svbool_t plo = svwhilelt_b64((uint64_t)0, (uint64_t)(nc < 8 ? nc : 8));
-            svbool_t phi = svwhilelt_b64((uint64_t)0, (uint64_t)(nc > 8 ? nc - 8 : 0));
-            svfloat64x4_t ql = svread_za64_f64_vg1x4((uint32_t)t);
-            svfloat64x4_t qh = svread_za64_f64_vg1x4((uint32_t)(t + 1));
-            svfloat64_t lo = svadd_x(p64, svadd_x(p64, svget4(ql, 0), svget4(ql, 1)),
-                                     svadd_x(p64, svget4(ql, 2), svget4(ql, 3)));
-            svfloat64_t hi = svadd_x(p64, svadd_x(p64, svget4(qh, 0), svget4(qh, 1)),
-                                     svadd_x(p64, svget4(qh, 2), svget4(qh, 3)));
-            double *rp = dst + n0;
-            double *rph = nc > 8 ? rp + 8 : rp;
-            if (pure) {
-                svst1_f64(plo, rp, lo);
-                svst1_f64(phi, rph, hi);
-            } else if (has_ep) {
-                ep_store_row(p64, plo, phi, rp, svcreate2(lo, hi), vb, va, read_dst, nodes, n_nodes,
-                             0, n0);
-            } else {
-                lo = svmul_x(p64, lo, vb);
-                hi = svmul_x(p64, hi, vb);
-                if (read_dst) {
-                    lo = svmla_x(p64, lo, svld1_f64(plo, rp), va);
-                    hi = svmla_x(p64, hi, svld1_f64(phi, rph), va);
-                }
-                svst1_f64(plo, rp, lo);
-                svst1_f64(phi, rph, hi);
-            }
-        }
-    }
-}
-
 // malloc that never requests 0 bytes. With k==0 (per_tile==0) the pack sizes
 // below are 0; a malloc(0) may return NULL, which the OOM checks would misread
 // as a real allocation failure (spurious rc=-1 for a valid k==0 GEMM).
 static void *xmalloc(size_t bytes) { return malloc(bytes ? bytes : 1); }
 
-int gemm_sme_f64_run(size_t m, size_t n, size_t k, double *dst, long dst_cs, long dst_rs,
-                     int read_dst, const double *lhs, long lhs_cs, long lhs_rs, const double *rhs,
-                     long rhs_cs, long rhs_rs, double alpha, double beta, const ep_desc_f64 *ep) {
+// Packed-B core, defined below; the unpacked driver ends in it.
+static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_cs, long dst_rs,
+                           int read_dst, const double *lhs, long lhs_cs, long lhs_rs,
+                           const double *b_pack, double alpha, double beta, const ep_desc_f64 *ep);
+
+static int run_core(size_t m, size_t n, size_t k, double *dst, long dst_cs, long dst_rs,
+                    int read_dst, const double *lhs, long lhs_cs, long lhs_rs, const double *rhs,
+                    long rhs_cs, long rhs_rs, double alpha, double beta, const ep_desc_f64 *ep) {
     if (m == 0 || n == 0) return 0;
     if (!read_dst) alpha = 0.0;
 
@@ -178,8 +108,8 @@ int gemm_sme_f64_run(size_t m, size_t n, size_t k, double *dst, long dst_cs, lon
     if (!b_pack) return -1;
     gemm_sme_f64_packb(b_pack, rhs, n, k, rhs_rs, rhs_cs);
 
-    int rc = gemm_sme_f64_run_packed(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs,
-                                     b_pack, alpha, beta, ep);
+    int rc = run_packed_core(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, b_pack,
+                             alpha, beta, ep);
     free(b_pack);
     return rc;
 }
@@ -198,10 +128,9 @@ void gemm_sme_f64_packb(double *b_pack, const double *rhs, size_t n, size_t k, l
 
 // Packed-B f64 GEMM: caller supplies B pre-packed via gemm_sme_f64_packb. No
 // run_small arm -- that reads B straight from a row-major rhs.
-int gemm_sme_f64_run_packed(size_t m, size_t n, size_t k, double *dst, long dst_cs, long dst_rs,
-                            int read_dst, const double *lhs, long lhs_cs, long lhs_rs,
-                            const double *b_pack, double alpha, double beta,
-                            const ep_desc_f64 *ep) {
+static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_cs, long dst_rs,
+                           int read_dst, const double *lhs, long lhs_cs, long lhs_rs,
+                           const double *b_pack, double alpha, double beta, const ep_desc_f64 *ep) {
     if (m == 0 || n == 0) return 0;
     if (!read_dst) alpha = 0.0;
     size_t m_tiles = (m + 15) / 16;
@@ -214,25 +143,11 @@ int gemm_sme_f64_run_packed(size_t m, size_t n, size_t k, double *dst, long dst_
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
     int big = ep_flops(m, n, k) >= (1u << 21);
-    if (m == 1 && dst_cs == 1) {
-        double *abc = apack_scratch<double>(ep_cmul(per_tile, sizeof(double)));
-        if (!abc) return -1;
-        for (size_t d = 0; d < k; d++) {
-            float64x2_t v = vdupq_n_f64(lhs[(long)d * lhs_cs]);
-            float64x2x4_t q = {{v, v, v, v}};
-            vst1q_f64_x4(abc + d * 8, q);
-        }
-        size_t G_CHUNK = 4; // tiles per chunk
-        size_t g_chunks = (n_tiles + G_CHUNK - 1) / G_CHUNK;
-        if (!big || g_chunks < 3) {
-            run_gemv(dst, abc, b_pack, n, k, 0, n_tiles, alpha, beta, read_dst, ep);
-            return 0;
-        }
-        dispatch_apply(g_chunks, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t ci) {
-          size_t nt0 = ci * G_CHUNK;
-          size_t nt1 = nt0 + G_CHUNK < n_tiles ? nt0 + G_CHUNK : n_tiles;
-          run_gemv(dst, abc, b_pack, n, k, nt0, nt1, alpha, beta, read_dst, ep);
-        });
+    if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
+        GemvRows<double> rows;
+        if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<double>)) return -1;
+        FloatRows<double, ep_desc_f64> out(dst, dst_rs, n, alpha, beta, read_dst, ep);
+        gemv_packed_run<DA>(out, rows, m, b_pack, k, 2 * n_tiles, 8, big);
         return 0;
     }
 
@@ -294,6 +209,27 @@ int gemm_sme_f64_run_packed(size_t m, size_t n, size_t k, double *dst, long dst_
 #undef PACKA_RANGE
     free(a_pack);
     return 0;
+}
+
+// A trailing gelu/silu/sigmoid/tanh runs as a NEON pass after either driver
+// (neon_act.h).
+int gemm_sme_f64_run(size_t m, size_t n, size_t k, double *dst, long dst_cs, long dst_rs,
+                     int read_dst, const double *lhs, long lhs_cs, long lhs_rs, const double *rhs,
+                     long rhs_cs, long rhs_rs, double alpha, double beta, const ep_desc_f64 *ep) {
+    return na_run(dst, m, n, dst_rs, dst_cs, ep, [&](const ep_desc_f64 *kep) {
+        return run_core(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs,
+                        rhs_rs, alpha, beta, kep);
+    });
+}
+
+int gemm_sme_f64_run_packed(size_t m, size_t n, size_t k, double *dst, long dst_cs, long dst_rs,
+                            int read_dst, const double *lhs, long lhs_cs, long lhs_rs,
+                            const double *b_pack, double alpha, double beta,
+                            const ep_desc_f64 *ep) {
+    return na_run(dst, m, n, dst_rs, dst_cs, ep, [&](const ep_desc_f64 *kep) {
+        return run_packed_core(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, b_pack,
+                               alpha, beta, kep);
+    });
 }
 
 // Batched f64: `count` same-shape row-major GEMMs in one streaming session, with

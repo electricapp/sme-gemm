@@ -9,10 +9,9 @@
 // --- f32 vector transcendentals (exp / log / erf) ---------------------------
 //
 // Streaming-SVE approximations in f32 working precision, pulled out of line
-// (noinline, like ep_act_rational_*) so they never bloat the node loop. Accuracy
-// target ~1e-4 relative for the inference regime, matching the spirit of the
-// rational tanh. exp uses range reduction by ln2 + a degree-5 minimax poly; log
-// extracts the f32 exponent via integer bit tricks + a degree-5 poly on the
+// (noinline, like ep_act_call_*) so they never bloat the node loop. Accuracy
+// is a few ULP of f32, but for erf's ~1.5e-7 absolute. exp uses range reduction by ln2 + a degree-5
+// minimax poly; log extracts the f32 exponent via integer bit tricks + a degree-5 poly on the
 // mantissa; erf is Abramowitz-Stegun 7.1.26 (rational, ~1.5e-7 max abs error).
 
 // exp(x) ~= 2^k * P(r), x = k*ln2 + r, |r| <= ln2/2.
@@ -149,45 +148,54 @@ static inline svfloat32_t ep_softplus_f32(svbool_t p32, svfloat32_t x) __arm_str
     return svadd_f32_x(p32, svmax_n_f32_x(p32, x, 0.0f), l);
 }
 
-// Rational tanh on a live f32 slice: f32 has svdiv, so this uses the same form
-// as the f16 path but at single precision with a wider clamp (no f16 overflow
-// concern). End-to-end GELU/SiLU/tanh error ~4e-2 worst-case, dominated by the
-// rational form; acceptable for fused f32 inference.
-static inline svfloat32_t ep_tanh_f32(svbool_t p32, svfloat32_t t) __arm_streaming {
-    t = svmin_n_f32_x(p32, svmax_n_f32_x(p32, t, -9.0f), 9.0f);
-    svfloat32_t t2 = svmul_f32_x(p32, t, t);
-    svfloat32_t num = svadd_n_f32_x(p32, t2, 27.0f);
-    svfloat32_t den = svadd_n_f32_x(p32, svmul_n_f32_x(p32, t2, 9.0f), 27.0f);
-    svfloat32_t th = svmul_f32_x(p32, t, svdiv_f32_x(p32, num, den));
-    return svmin_n_f32_x(p32, svmax_n_f32_x(p32, th, -1.0f), 1.0f);
+// sigmoid(x) = 1 / (1 + exp(-x)); exp saturates to +inf and 0, so this does to 0 and 1.
+static inline svfloat32_t ep_sigmoid_f32(svbool_t p32, svfloat32_t x) __arm_streaming {
+    svfloat32_t e = ep_exp_f32(p32, svneg_f32_x(p32, x));
+    return svdiv_f32_x(p32, svdup_n_f32(1.0f), svadd_n_f32_x(p32, e, 1.0f));
 }
 
-// Rational GELU/SiLU/TANH/SIGMOID + the transcendental Group-B activations +
+// tanh(x) = m / (m + 2), m = expm1(2x) = 2^n*(e^r - 1) + (2^n - 1). Keeping e^r - 1
+// apart from the 1 is what holds the relative error near 0, where 2*sigmoid(2x) - 1
+// would cancel. |x| > 10 rounds to 1; NaN propagates.
+static inline svfloat32_t ep_tanh_f32(svbool_t p32, svfloat32_t x) __arm_streaming {
+    x = svmin_n_f32_x(p32, svmax_n_f32_x(p32, x, -10.0f), 10.0f);
+    x = svadd_f32_x(p32, x, x);
+    svfloat32_t n = svrintn_f32_x(p32, svmul_n_f32_x(p32, x, 1.4426950408889634f));
+    svfloat32_t r = svmls_n_f32_x(p32, x, n, 0.6931471824645996f);
+    r = svmls_n_f32_x(p32, r, n, -1.904654323148236e-9f);
+    svfloat32_t p = svdup_n_f32(1.9875691500e-4f); // ep_exp_f32's P
+    p = svmad_n_f32_x(p32, p, r, 1.3981999507e-3f);
+    p = svmad_n_f32_x(p32, p, r, 8.3334519073e-3f);
+    p = svmad_n_f32_x(p32, p, r, 4.1665795894e-2f);
+    p = svmad_n_f32_x(p32, p, r, 1.6666665459e-1f);
+    p = svmad_n_f32_x(p32, p, r, 5.0000001201e-1f);
+    svfloat32_t e = svmla_f32_x(p32, r, svmul_f32_x(p32, r, r), p);
+    svfloat32_t s = svreinterpret_f32_s32(
+        svlsl_n_s32_x(p32, svadd_n_s32_x(p32, svcvt_s32_f32_x(p32, n), 127), 23));
+    svfloat32_t m = svmla_f32_x(p32, svsub_n_f32_x(p32, s, 1.0f), s, e);
+    return svdiv_f32_x(p32, m, svadd_n_f32_x(p32, m, 2.0f));
+}
+
+// GELU/SiLU/TANH/SIGMOID + the transcendental Group-B activations +
 // the divide/sqrt Group-A activations, all pulled out of line (mirrors the f16
 // split): this is what bloats the epilogue past the inliner, so keeping it here
 // lets the common add/mul/relu node path inline cleanly into the node-major tile
 // loops. `alpha` is the LEAKY_RELU/ELU parameter (ignored by other kinds).
-__attribute__((noinline)) static svfloat32_t ep_act_rational_f32(svbool_t p32, svfloat32_t x,
-                                                                 int act,
-                                                                 float alpha) __arm_streaming {
-    if (act == EP_ACT_GELU) {
-        svfloat32_t x2 = svmul_f32_x(p32, x, x);
-        svfloat32_t inner = svmul_f32_x(
-            p32, x, svadd_n_f32_x(p32, svmul_n_f32_x(p32, x2, 0.044715f), 1.0f));
-        svfloat32_t t = svmul_n_f32_x(p32, inner, 0.7978845608f);
-        svfloat32_t th = ep_tanh_f32(p32, t);
-        return svmul_n_f32_x(p32, svmul_f32_x(p32, x, svadd_n_f32_x(p32, th, 1.0f)), 0.5f);
+__attribute__((noinline)) static svfloat32_t ep_act_call_f32(svbool_t p32, svfloat32_t x, int act,
+                                                             float alpha) __arm_streaming {
+    if (act == EP_ACT_GELU) { // 0.5x(1 + tanh(t)) = x * sigmoid(2t)
+        svfloat32_t c = svmad_n_f32_x(p32, svmul_f32_x(p32, x, x), svdup_n_f32(0.044715f), 1.0f);
+        svfloat32_t u = svmul_n_f32_x(p32, svmul_f32_x(p32, x, c), 1.5957691216f);
+        return svmul_f32_x(p32, x, ep_sigmoid_f32(p32, u));
     }
     if (act == EP_ACT_SILU) {
-        svfloat32_t th = ep_tanh_f32(p32, svmul_n_f32_x(p32, x, 0.5f));
-        return svmul_n_f32_x(p32, svmul_f32_x(p32, x, svadd_n_f32_x(p32, th, 1.0f)), 0.5f);
+        return svmul_f32_x(p32, x, ep_sigmoid_f32(p32, x));
     }
     if (act == EP_ACT_TANH) {
         return ep_tanh_f32(p32, x);
     }
     if (act == EP_ACT_SIGMOID) {
-        svfloat32_t th = ep_tanh_f32(p32, svmul_n_f32_x(p32, x, 0.5f));
-        return svmul_n_f32_x(p32, svadd_n_f32_x(p32, th, 1.0f), 0.5f);
+        return ep_sigmoid_f32(p32, x);
     }
     // --- Group A (exact, but out-of-line to keep the node loop slim) ---
     if (act == EP_ACT_LEAKY_RELU) {
@@ -261,108 +269,6 @@ __attribute__((noinline)) static svfloat32_t ep_act_rational_f32(svbool_t p32, s
     if (act == EP_ACT_GELU_EXACT) {
         svfloat32_t e = ep_erf_f32(p32, svmul_n_f32_x(p32, x, 0.7071067811865476f));
         return svmul_n_f32_x(p32, svmul_f32_x(p32, x, svadd_n_f32_x(p32, e, 1.0f)), 0.5f);
-    }
-    return x;
-}
-
-static inline svfloat32_t ep_act_apply_f32(svbool_t p32, svfloat32_t x, int act,
-                                           float alpha) __arm_streaming {
-    if (act == EP_ACT_RELU) {
-        return svmaxnm_n_f32_x(p32, x, 0.0f);
-    }
-    if (act == EP_ACT_NONE) {
-        return x;
-    }
-    return ep_act_rational_f32(p32, x, act, alpha);
-}
-
-// Walk the op-graph over one live f32 vector `x`: the integer kernels'
-// dequantized slices. span_n != 0 (row-major dst, vector spans N) -> COL/TENSOR
-// are vector loads, ROW/SCALAR splats; span_n == 0 (col-major dst, vector spans
-// M) -> ROW is the vector load, COL/SCALAR splats; TENSOR routes to the scalar
-// path.
-static inline svfloat32_t ep_apply_nodes_f32(svbool_t p32, svbool_t pst, svfloat32_t x,
-                                             const EpNode *nodes, uint32_t n_nodes, int span_n,
-                                             size_t i, size_t n0, size_t m0) __arm_streaming {
-    for (uint32_t t = 0; t < n_nodes; t++) {
-        const EpNode *nd = &nodes[t];
-        const float *p = (const float *)nd->ptr;
-        switch (nd->op) {
-            case EP_OP_ADD_SCALAR: x = svadd_n_f32_x(p32, x, nd->scalar); break;
-            case EP_OP_MUL_SCALAR: x = svmul_n_f32_x(p32, x, nd->scalar); break;
-            case EP_OP_ADD_ROW:
-                if (span_n) x = svadd_n_f32_x(p32, x, p[i]);
-                else x = svadd_f32_x(p32, x, svld1_f32(pst, p + m0));
-                break;
-            case EP_OP_MUL_ROW:
-                if (span_n) x = svmul_n_f32_x(p32, x, p[i]);
-                else x = svmul_f32_x(p32, x, svld1_f32(pst, p + m0));
-                break;
-            case EP_OP_ADD_COL:
-                if (span_n) x = svadd_f32_x(p32, x, svld1_f32(pst, p + n0));
-                else x = svadd_n_f32_x(p32, x, p[i]);
-                break;
-            case EP_OP_MUL_COL:
-                if (span_n) x = svmul_f32_x(p32, x, svld1_f32(pst, p + n0));
-                else x = svmul_n_f32_x(p32, x, p[i]);
-                break;
-            case EP_OP_ADD_TENSOR:
-                x = svadd_f32_x(p32, x, svld1_f32(pst, p + i * nd->ld + n0));
-                break;
-            case EP_OP_MUL_TENSOR:
-                x = svmul_f32_x(p32, x, svld1_f32(pst, p + i * nd->ld + n0));
-                break;
-            case EP_OP_ACT: x = ep_act_apply_f32(p32, x, (int)nd->aux, nd->scalar); break;
-            case EP_OP_MAX_SCALAR: x = svmaxnm_n_f32_x(p32, x, nd->scalar); break;
-            case EP_OP_MIN_SCALAR: x = svminnm_n_f32_x(p32, x, nd->scalar); break;
-            case EP_OP_SUB_SCALAR: x = svsub_n_f32_x(p32, x, nd->scalar); break;
-            case EP_OP_DIV_SCALAR: x = EP_DIV_SPLAT_F32(p32, x, nd->scalar); break;
-            case EP_OP_SUB_ROW:
-                if (span_n) x = svsub_n_f32_x(p32, x, p[i]);
-                else x = svsub_f32_x(p32, x, svld1_f32(pst, p + m0));
-                break;
-            case EP_OP_DIV_ROW:
-                if (span_n) x = EP_DIV_SPLAT_F32(p32, x, p[i]);
-                else x = svdiv_f32_x(p32, x, svld1_f32(pst, p + m0));
-                break;
-            case EP_OP_MAX_ROW:
-                if (span_n) x = svmaxnm_n_f32_x(p32, x, p[i]);
-                else x = svmaxnm_f32_x(p32, x, svld1_f32(pst, p + m0));
-                break;
-            case EP_OP_MIN_ROW:
-                if (span_n) x = svminnm_n_f32_x(p32, x, p[i]);
-                else x = svminnm_f32_x(p32, x, svld1_f32(pst, p + m0));
-                break;
-            case EP_OP_SUB_COL:
-                if (span_n) x = svsub_f32_x(p32, x, svld1_f32(pst, p + n0));
-                else x = svsub_n_f32_x(p32, x, p[i]);
-                break;
-            case EP_OP_DIV_COL:
-                if (span_n) x = svdiv_f32_x(p32, x, svld1_f32(pst, p + n0));
-                else x = EP_DIV_SPLAT_F32(p32, x, p[i]);
-                break;
-            case EP_OP_MAX_COL:
-                if (span_n) x = svmaxnm_f32_x(p32, x, svld1_f32(pst, p + n0));
-                else x = svmaxnm_n_f32_x(p32, x, p[i]);
-                break;
-            case EP_OP_MIN_COL:
-                if (span_n) x = svminnm_f32_x(p32, x, svld1_f32(pst, p + n0));
-                else x = svminnm_n_f32_x(p32, x, p[i]);
-                break;
-            case EP_OP_SUB_TENSOR:
-                x = svsub_f32_x(p32, x, svld1_f32(pst, p + i * nd->ld + n0));
-                break;
-            case EP_OP_DIV_TENSOR:
-                x = svdiv_f32_x(p32, x, svld1_f32(pst, p + i * nd->ld + n0));
-                break;
-            case EP_OP_MAX_TENSOR:
-                x = svmaxnm_f32_x(p32, x, svld1_f32(pst, p + i * nd->ld + n0));
-                break;
-            case EP_OP_MIN_TENSOR:
-                x = svminnm_f32_x(p32, x, svld1_f32(pst, p + i * nd->ld + n0));
-                break;
-            default: break;
-        }
     }
     return x;
 }

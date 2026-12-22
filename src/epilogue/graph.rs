@@ -205,17 +205,13 @@ impl<'a, T: Element + PackedEpilogue> Epilogue<'a, T> {
     pub fn silu(self) -> Self {
         self.activation(Activation::Silu)
     }
-    /// Trailing `x = tanh(x)`. On the SME path this shares the gelu/silu
-    /// in-register rational approximation (~4e-2 abs error vs libm, directly
-    /// exposed here since there is no envelope); the scalar fallback is exact.
+    /// Trailing `x = tanh(x)`, accurate relative to the result near 0 too.
     #[must_use]
     pub const fn tanh(mut self) -> Self {
         self.act = Some(EP_ACT_TANH);
         self
     }
-    /// Trailing `x = sigmoid(x)`. On the SME path this shares the gelu/silu
-    /// in-register rational approximation (~4e-2 abs error vs libm, directly
-    /// exposed here since there is no envelope); the scalar fallback is exact.
+    /// Trailing `x = sigmoid(x)`.
     #[must_use]
     pub const fn sigmoid(mut self) -> Self {
         self.act = Some(EP_ACT_SIGMOID);

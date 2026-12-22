@@ -195,11 +195,13 @@ pub fn attention_kv_causal_f16(
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let kernel = if rows >= SME_ROWS && crate::probe::caps().sme {
+        let sme = rows >= SME_ROWS && crate::probe::caps().sme;
+        let kernel = if sme {
             crate::ffi::attn_kv_causal_sme_f16
         } else {
             crate::ffi::attn_kv_causal_f16
         };
+        let _busy = sme.then(|| crate::warm::busy("attn_kv_causal_sme_f16", rows, keys, head_dim));
         // SAFETY: shapes checked above: k/v cover start+rows rows of ld, q and
         // out cover rows*heads*head_dim; f16 is repr(transparent) over u16.
         let rc = unsafe {

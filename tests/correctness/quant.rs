@@ -288,10 +288,7 @@ fn opgraph_i8_dequant() {
                 mr = mr.max((f64::from(c[i * n + j]) - v).abs() / (1.0 + v.abs()));
             }
         }
-        // 3e-2: the fused dequant store is vectorized (like every other epilogue
-        // path), so the trailing gelu uses the in-register rational-tanh
-        // approximation (~2e-2 here) rather than a per-cell scalar libm call.
-        assert!(mr < 3e-2, "opgraph i8-dequant {m}x{n}x{k}: max_rel={mr}");
+        assert!(mr < 1e-5, "opgraph i8-dequant {m}x{n}x{k}: max_rel={mr}");
 
         // Tight check of the dequant-specific arithmetic (i32->f32 convert + scale)
         // and the exact ops, with relu (exact in both paths) so no approximation

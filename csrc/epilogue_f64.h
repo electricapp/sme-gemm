@@ -114,41 +114,49 @@ static inline svfloat64_t ep_softplus_f64(svbool_t p64, svfloat64_t x) __arm_str
     return svadd_f64_x(p64, svmax_n_f64_x(p64, x, 0.0), l);
 }
 
-// Rational tanh on a live f64 slice: same form as the f32 path at double
-// precision. End-to-end GELU/SiLU/tanh error is dominated by the rational form
-// (~4e-2 worst-case), not the double precision; acceptable for fused inference.
-static inline svfloat64_t ep_tanh_f64(svbool_t p64, svfloat64_t t) __arm_streaming {
-    t = svmin_n_f64_x(p64, svmax_n_f64_x(p64, t, -20.0), 20.0);
-    svfloat64_t t2 = svmul_f64_x(p64, t, t);
-    svfloat64_t num = svadd_n_f64_x(p64, t2, 27.0);
-    svfloat64_t den = svadd_n_f64_x(p64, svmul_n_f64_x(p64, t2, 9.0), 27.0);
-    svfloat64_t th = svmul_f64_x(p64, t, svdiv_f64_x(p64, num, den));
-    return svmin_n_f64_x(p64, svmax_n_f64_x(p64, th, -1.0), 1.0);
+// sigmoid and tanh as in epilogue_f32.h, at double precision.
+static inline svfloat64_t ep_sigmoid_f64(svbool_t p64, svfloat64_t x) __arm_streaming {
+    svfloat64_t e = ep_exp_f64(p64, svneg_f64_x(p64, x));
+    return svdiv_f64_x(p64, svdup_n_f64(1.0), svadd_n_f64_x(p64, e, 1.0));
 }
 
-// Rational GELU/SiLU/TANH/SIGMOID pulled out of line (mirrors the f16/f32 split)
+static inline svfloat64_t ep_tanh_f64(svbool_t p64, svfloat64_t x) __arm_streaming {
+    x = svmin_n_f64_x(p64, svmax_n_f64_x(p64, x, -20.0), 20.0);
+    x = svadd_f64_x(p64, x, x);
+    svfloat64_t n = svrintn_f64_x(p64, svmul_n_f64_x(p64, x, 1.4426950408889634));
+    svfloat64_t r = svmls_n_f64_x(p64, x, n, 6.93147180369123816490e-01);
+    r = svmls_n_f64_x(p64, r, n, 1.90821492927058770002e-10);
+    svfloat64_t p = svdup_n_f64(1.6059043836821613e-10); // 1/13!
+    p = svmad_n_f64_x(p64, p, r, 2.0876756987868099e-9); // 1/12!
+    p = svmad_n_f64_x(p64, p, r, 2.5052108385441720e-8); // 1/11!
+    p = svmad_n_f64_x(p64, p, r, 2.7557319223985893e-7); // 1/10!
+    p = svmad_n_f64_x(p64, p, r, 2.7557319223985888e-6); // 1/9!
+    p = svmad_n_f64_x(p64, p, r, 2.4801587301587302e-5); // 1/8!
+    p = svmad_n_f64_x(p64, p, r, 1.9841269841269841e-4); // 1/7!
+    p = svmad_n_f64_x(p64, p, r, 1.3888888888888889e-3); // 1/6!
+    p = svmad_n_f64_x(p64, p, r, 8.3333333333333332e-3); // 1/5!
+    p = svmad_n_f64_x(p64, p, r, 4.1666666666666664e-2); // 1/4!
+    p = svmad_n_f64_x(p64, p, r, 1.6666666666666666e-1); // 1/3!
+    p = svmad_n_f64_x(p64, p, r, 5.0000000000000000e-1); // 1/2!
+    svfloat64_t e = svmla_f64_x(p64, r, svmul_f64_x(p64, r, r), p);
+    svfloat64_t s = svreinterpret_f64_s64(
+        svlsl_n_s64_x(p64, svadd_n_s64_x(p64, svcvt_s64_f64_x(p64, n), 1023), 52));
+    svfloat64_t m = svmla_f64_x(p64, svsub_n_f64_x(p64, s, 1.0), s, e);
+    return svdiv_f64_x(p64, m, svadd_n_f64_x(p64, m, 2.0));
+}
+
+// GELU/SiLU/TANH/SIGMOID and the rest pulled out of line (mirrors the f16/f32 split)
 // so the common add/mul/relu node path inlines cleanly into the node-major loops.
 __attribute__((noinline)) static inline svfloat64_t
-ep_act_rational_f64(svbool_t p64, svfloat64_t x, int act, double alpha) __arm_streaming {
-    if (act == EP_ACT_GELU) {
-        svfloat64_t x2 = svmul_f64_x(p64, x, x);
-        svfloat64_t inner = svmul_f64_x(
-            p64, x, svadd_n_f64_x(p64, svmul_n_f64_x(p64, x2, 0.044715), 1.0));
-        svfloat64_t t = svmul_n_f64_x(p64, inner, 0.7978845608028654);
-        svfloat64_t th = ep_tanh_f64(p64, t);
-        return svmul_n_f64_x(p64, svmul_f64_x(p64, x, svadd_n_f64_x(p64, th, 1.0)), 0.5);
+ep_act_call_f64(svbool_t p64, svfloat64_t x, int act, double alpha) __arm_streaming {
+    if (act == EP_ACT_GELU) { // 0.5x(1 + tanh(t)) = x * sigmoid(2t)
+        svfloat64_t c = svmad_n_f64_x(p64, svmul_f64_x(p64, x, x), svdup_n_f64(0.044715), 1.0);
+        svfloat64_t u = svmul_n_f64_x(p64, svmul_f64_x(p64, x, c), 1.5957691216057308);
+        return svmul_f64_x(p64, x, ep_sigmoid_f64(p64, u));
     }
-    if (act == EP_ACT_SILU) {
-        svfloat64_t th = ep_tanh_f64(p64, svmul_n_f64_x(p64, x, 0.5));
-        return svmul_n_f64_x(p64, svmul_f64_x(p64, x, svadd_n_f64_x(p64, th, 1.0)), 0.5);
-    }
-    if (act == EP_ACT_TANH) {
-        return ep_tanh_f64(p64, x);
-    }
-    if (act == EP_ACT_SIGMOID) {
-        svfloat64_t th = ep_tanh_f64(p64, svmul_n_f64_x(p64, x, 0.5));
-        return svmul_n_f64_x(p64, svadd_n_f64_x(p64, th, 1.0), 0.5);
-    }
+    if (act == EP_ACT_SILU) return svmul_f64_x(p64, x, ep_sigmoid_f64(p64, x));
+    if (act == EP_ACT_TANH) return ep_tanh_f64(p64, x);
+    if (act == EP_ACT_SIGMOID) return ep_sigmoid_f64(p64, x);
     // --- Group A ---
     if (act == EP_ACT_LEAKY_RELU) {
         svfloat64_t pos = svmax_n_f64_x(p64, x, 0.0);

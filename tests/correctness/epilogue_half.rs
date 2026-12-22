@@ -155,8 +155,7 @@ fn f16_activations_gelu_silu() {
             let want: Vec<f64> = base.iter().map(|&v| f(v)).collect();
             let mr = max_rel(&c, &want);
             worst = worst.max(mr);
-            // f16 rational-tanh approx: ~2-3% near the f16 floor.
-            assert!(mr < 6e-2, "f16 {act:?} {m}x{n}x{k}: max_rel={mr}");
+            assert!(mr < 1e-2, "f16 {act:?} {m}x{n}x{k}: max_rel={mr}");
         }
     }
     eprintln!("f16 GELU/SiLU worst max_rel = {worst:.4}");
@@ -410,7 +409,7 @@ fn opgraph_f16_mulcol_addcol_silu() {
             }
         }
         assert!(
-            mr < 6e-2,
+            mr < 1e-2,
             "opgraph f16 mulcol+addcol+silu {m}x{n}x{k}: {mr}"
         );
     }

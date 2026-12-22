@@ -49,228 +49,6 @@ static size_t f32_workers(size_t chunks) {
     return w > SME_F32_MAX_WORKERS ? SME_F32_MAX_WORKERS : w;
 }
 
-// m <= 4: SME2 multi-vector FMLA into ZA vector groups instead of MOPA; see
-// run_gemv in gemm_half.h. 16-column bands, two per 32-wide tile; `abc` is
-// [rows][k][16] broadcast A; b_pack points at tile nt_lo. The bound is FMLA
-// issue (~3 cycles per vg1x4, measured), and the P-cluster's one SME unit is
-// shared, so more threads do not raise it.
-#define GEMV_MAXR 2 // f32 MOPA issues ~2x the FMLA rate, so the crossover is lower
-__arm_locally_streaming __arm_new("za") static void run_gemv(float *dst, long dst_rs,
-                                                             const float *abc, size_t rows,
-                                                             const float *b_pack, size_t n,
-                                                             size_t k, size_t nt_lo, size_t nt_hi,
-                                                             float alpha, float beta, int read_dst,
-                                                             const ep_desc_f32 *ep) {
-    svbool_t p32 = svptrue_b32();
-    svcount_t pn = svptrue_c32();
-    const svfloat32_t va = svdup_n_f32(alpha);
-    const svfloat32_t vb = svdup_n_f32(beta);
-    int has_ep = ep && ep->n_nodes > 0;
-    int pure = (beta == 1.0f && !read_dst && !has_ep);
-    const EpNode *nodes = has_ep ? ep->nodes : NULL;
-    uint32_t n_nodes = has_ep ? ep->n_nodes : 0;
-    size_t per_band = ep_cmul(k, 16); // also the stride between abc rows
-    size_t kfull = k & ~(size_t)3;
-    svcount_t pt = svwhilelt_c32((uint64_t)0, (uint64_t)((k - kfull) * 16), 4);
-    // Two tiles (four bands) per pass, so rows x bands <= 16 vector groups.
-    for (size_t nt = nt_lo; nt < nt_hi; nt += 2) {
-        size_t T = nt_hi - nt < 2 ? 2 * (nt_hi - nt) : 4; // bands
-        const float *b = b_pack + 2 * (nt - nt_lo) * per_band;
-        svzero_za();
-        if (T == 4) {
-            for (size_t d = 0; d < kfull; d += 4) {
-                svfloat32x4_t B0 = svld1_f32_x4(pn, b + d * 16);
-                svfloat32x4_t B1 = svld1_f32_x4(pn, b + per_band + d * 16);
-                svfloat32x4_t B2 = svld1_f32_x4(pn, b + 2 * per_band + d * 16);
-                svfloat32x4_t B3 = svld1_f32_x4(pn, b + 3 * per_band + d * 16);
-                for (size_t r = 0; r < rows; r++) {
-                    svfloat32x4_t A = svld1_f32_x4(pn, abc + r * per_band + d * 16);
-                    uint32_t w = (uint32_t)(4 * r);
-                    svmla_za32_f32_vg1x4(w, B0, A);
-                    svmla_za32_f32_vg1x4(w + 1, B1, A);
-                    svmla_za32_f32_vg1x4(w + 2, B2, A);
-                    svmla_za32_f32_vg1x4(w + 3, B3, A);
-                }
-            }
-        } else {
-            for (size_t t = 0; t < T; t++)
-                for (size_t d = 0; d < kfull; d += 4) {
-                    svfloat32x4_t B = svld1_f32_x4(pn, b + t * per_band + d * 16);
-                    for (size_t r = 0; r < rows; r++)
-                        svmla_za32_f32_vg1x4((uint32_t)(4 * r + t), B,
-                                             svld1_f32_x4(pn, abc + r * per_band + d * 16));
-                }
-        }
-        if (kfull < k)
-            for (size_t t = 0; t < T; t++) {
-                svfloat32x4_t B = svld1_f32_x4(pt, b + t * per_band + kfull * 16);
-                for (size_t r = 0; r < rows; r++)
-                    svmla_za32_f32_vg1x4((uint32_t)(4 * r + t), B,
-                                         svld1_f32_x4(pt, abc + r * per_band + kfull * 16));
-            }
-        for (size_t r = 0; r < rows; r++)
-            for (size_t t = 0; t < T; t += 2) {
-                size_t n0 = (nt + t / 2) * 32;
-                size_t nc = n - n0 < 32 ? n - n0 : 32;
-                svbool_t plo = svwhilelt_b32((uint32_t)0, (uint32_t)(nc < 16 ? nc : 16));
-                svbool_t phi = svwhilelt_b32((uint32_t)0, (uint32_t)(nc > 16 ? nc - 16 : 0));
-                svfloat32x4_t ql = svread_za32_f32_vg1x4((uint32_t)(4 * r + t));
-                svfloat32x4_t qh = svread_za32_f32_vg1x4((uint32_t)(4 * r + t + 1));
-                svfloat32_t lo = svadd_x(p32, svadd_x(p32, svget4(ql, 0), svget4(ql, 1)),
-                                         svadd_x(p32, svget4(ql, 2), svget4(ql, 3)));
-                svfloat32_t hi = svadd_x(p32, svadd_x(p32, svget4(qh, 0), svget4(qh, 1)),
-                                         svadd_x(p32, svget4(qh, 2), svget4(qh, 3)));
-                float *rp = dst + (long)r * dst_rs + n0;
-                float *rph = nc > 16 ? rp + 16 : rp;
-                if (pure) {
-                    svst1_f32(plo, rp, lo);
-                    svst1_f32(phi, rph, hi);
-                } else if (has_ep) {
-                    ep_store_row(p32, plo, phi, rp, svcreate2(lo, hi), vb, va, read_dst, nodes,
-                                 n_nodes, r, n0);
-                } else {
-                    lo = svmul_x(p32, lo, vb);
-                    hi = svmul_x(p32, hi, vb);
-                    if (read_dst) {
-                        lo = svmla_x(p32, lo, svld1_f32(plo, rp), va);
-                        hi = svmla_x(p32, hi, svld1_f32(phi, rph), va);
-                    }
-                    svst1_f32(plo, rp, lo);
-                    svst1_f32(phi, rph, hi);
-                }
-            }
-    }
-}
-
-// Row-major-B GEMV read in place (`b_rm` is column nt_lo*32, row stride b_rs).
-// One load is four bands at one depth, so it takes the tuple-by-vector FMLA,
-// which issues ~25% faster than run_gemv's tuple-by-tuple form; group (r, g, p)
-// holds band group g's depth phase p. Loads go depth-major across the pass's
-// band groups: down one band group at a power-of-two stride every load hits the
-// same L2 bank (1.8x slower, measured). Each band still sums its four depth
-// phases in run_gemv's order, so the two agree bit for bit.
-//
-// One pass's accumulate, inlined per row count (see gemm_half.h's twin).
-__attribute__((always_inline)) static inline void
-gemv_rm_acc(size_t rows, const float *b, long b_rs, const float *abc, size_t per_band, size_t k,
-            size_t G, svcount_t pc0, svcount_t pc1, svcount_t pc2,
-            svcount_t pc3) __arm_streaming __arm_inout("za") {
-    svbool_t p32 = svptrue_b32();
-    svcount_t pn = svptrue_c32();
-    size_t BG = 4 / rows, kfull = k & ~(size_t)3;
-#define GEMV_FMLA(r, p, a_)                                                                        \
-    if (rows > (r)) {                                                                              \
-        uint32_t w = (uint32_t)(4 * (r) * BG + (p));                                               \
-        svmla_single_za32_f32_vg1x4(w, B0, a_);                                                    \
-        if (G > 1) svmla_single_za32_f32_vg1x4(w + 4, B1, a_);                                     \
-        if (G > 2) svmla_single_za32_f32_vg1x4(w + 8, B2, a_);                                     \
-        if (G > 3) svmla_single_za32_f32_vg1x4(w + 12, B3, a_);                                    \
-    }
-#define GEMV_ROW(p, row, AV)                                                                       \
-    {                                                                                              \
-        svfloat32x4_t B0 = svld1_f32_x4(pc0, (row)), B1 = B0, B2 = B0, B3 = B0;                    \
-        if (G > 1) B1 = svld1_f32_x4(pc1, (row) + 64);                                             \
-        if (G > 2) B2 = svld1_f32_x4(pc2, (row) + 128);                                            \
-        if (G > 3) B3 = svld1_f32_x4(pc3, (row) + 192);                                            \
-        GEMV_FMLA(0, p, AV(0))                                                                     \
-        GEMV_FMLA(1, p, AV(1))                                                                     \
-    }
-    size_t d = 0;
-    for (; d < kfull; d += 4) {
-        const float *b0 = b + (long)d * b_rs;
-        svfloat32x4_t A0 = svld1_f32_x4(pn, abc + d * 16), A1 = A0;
-        if (rows > 1) A1 = svld1_f32_x4(pn, abc + per_band + d * 16);
-#define AV0(r) svget4(A##r, 0)
-#define AV1(r) svget4(A##r, 1)
-#define AV2(r) svget4(A##r, 2)
-#define AV3(r) svget4(A##r, 3)
-        GEMV_ROW(0, b0, AV0)
-        GEMV_ROW(1, b0 + b_rs, AV1)
-        GEMV_ROW(2, b0 + 2 * b_rs, AV2)
-        GEMV_ROW(3, b0 + 3 * b_rs, AV3)
-#undef AV0
-#undef AV1
-#undef AV2
-#undef AV3
-    }
-#define AVT(r) svld1_f32(p32, abc + (r) * per_band + d * 16)
-    for (; d < k; d++)
-        GEMV_ROW(d - kfull, b + (long)d * b_rs, AVT)
-#undef AVT
-#undef GEMV_ROW
-#undef GEMV_FMLA
-}
-
-__arm_locally_streaming __arm_new("za") static void run_gemv_rm(
-    float *dst, long dst_rs, const float *abc, size_t rows, const float *b_rm, long b_rs, size_t n,
-    size_t k, size_t nt_lo, size_t nt_hi, float alpha, float beta, int read_dst,
-    const ep_desc_f32 *ep) {
-    svbool_t p32 = svptrue_b32();
-    const svfloat32_t va = svdup_n_f32(alpha);
-    const svfloat32_t vb = svdup_n_f32(beta);
-    int has_ep = ep && ep->n_nodes > 0;
-    int pure = (beta == 1.0f && !read_dst && !has_ep);
-    const EpNode *nodes = has_ep ? ep->nodes : NULL;
-    uint32_t n_nodes = has_ep ? ep->n_nodes : 0;
-    size_t per_band = ep_cmul(k, 16); // the stride between abc rows
-    size_t BG = 4 / rows;             // band groups (64 columns, two tiles) per pass
-    for (size_t nt = nt_lo; nt < nt_hi; nt += 2 * BG) {
-        size_t G = (nt_hi - nt + 1) / 2 < BG ? (nt_hi - nt + 1) / 2 : BG;
-        const float *b = b_rm + (nt - nt_lo) * 32;
-        svcount_t pc0 = svwhilelt_c32((uint64_t)nt * 32, (uint64_t)n, 4);
-        svcount_t pc1 = svwhilelt_c32((uint64_t)nt * 32 + 64, (uint64_t)n, 4);
-        svcount_t pc2 = svwhilelt_c32((uint64_t)nt * 32 + 128, (uint64_t)n, 4);
-        svcount_t pc3 = svwhilelt_c32((uint64_t)nt * 32 + 192, (uint64_t)n, 4);
-        svzero_za();
-        if (rows == 1)
-            gemv_rm_acc(1, b, b_rs, abc, per_band, k, G, pc0, pc1, pc2, pc3);
-        else
-            gemv_rm_acc(2, b, b_rs, abc, per_band, k, G, pc0, pc1, pc2, pc3);
-        for (size_t r = 0; r < rows; r++)
-            for (size_t g = 0; g < G; g++) {
-                uint32_t w = (uint32_t)(4 * (r * BG + g));
-                svfloat32x4_t Q0 = svread_za32_f32_vg1x4(w), Q1 = svread_za32_f32_vg1x4(w + 1);
-                svfloat32x4_t Q2 = svread_za32_f32_vg1x4(w + 2), Q3 = svread_za32_f32_vg1x4(w + 3);
-                size_t T = 2 * (nt_hi - nt) - 4 * g < 4 ? 2 * (nt_hi - nt) - 4 * g : 4; // bands
-                size_t ntg = nt + 2 * g;
-            // Tile i = bands 2i, 2i+1, each its four phase partials in run_gemv's order.
-#define GEMV_BAND(j)                                                                               \
-    svadd_x(p32, svadd_x(p32, svget4(Q0, j), svget4(Q1, j)),                                       \
-            svadd_x(p32, svget4(Q2, j), svget4(Q3, j)))
-#define GEMV_ST(i)                                                                                 \
-    if (2 * i < T) {                                                                               \
-        size_t n0 = (ntg + i) * 32;                                                                \
-        size_t nc = n - n0 < 32 ? n - n0 : 32;                                                     \
-        svbool_t plo = svwhilelt_b32((uint32_t)0, (uint32_t)(nc < 16 ? nc : 16));                  \
-        svbool_t phi = svwhilelt_b32((uint32_t)0, (uint32_t)(nc > 16 ? nc - 16 : 0));              \
-        svfloat32_t lo = GEMV_BAND(2 * i), hi = GEMV_BAND(2 * i + 1);                              \
-        float *rp = dst + (long)r * dst_rs + n0;                                                   \
-        float *rph = nc > 16 ? rp + 16 : rp;                                                       \
-        if (pure) {                                                                                \
-            svst1_f32(plo, rp, lo);                                                                \
-            svst1_f32(phi, rph, hi);                                                               \
-        } else if (has_ep) {                                                                       \
-            ep_store_row(p32, plo, phi, rp, svcreate2(lo, hi), vb, va, read_dst, nodes, n_nodes,   \
-                         r, n0);                                                                   \
-        } else {                                                                                   \
-            lo = svmul_x(p32, lo, vb);                                                             \
-            hi = svmul_x(p32, hi, vb);                                                             \
-            if (read_dst) {                                                                        \
-                lo = svmla_x(p32, lo, svld1_f32(plo, rp), va);                                     \
-                hi = svmla_x(p32, hi, svld1_f32(phi, rph), va);                                    \
-            }                                                                                      \
-            svst1_f32(plo, rp, lo);                                                                \
-            svst1_f32(phi, rph, hi);                                                               \
-        }                                                                                          \
-    }
-                GEMV_ST(0)
-                GEMV_ST(1)
-#undef GEMV_ST
-#undef GEMV_BAND
-            }
-    }
-}
-
 // Transpose row-major A into the packed [k, 16] layout using ZA itself: a
 // vertical load writes a memory vector into a tile COLUMN, a horizontal store
 // reads a tile ROW back out, so 16 of each transpose a 16x16 block. That is 32
@@ -318,20 +96,6 @@ __arm_locally_streaming __arm_new("za") static void packa_sme(float *a_pack, con
             for (size_t i = 0; i < 16; i++)
                 dst[d * 16 + i] = (i < vr) ? lhs[(long)(r0 + i) * lhs_rs + (long)d] : 0.0f;
     }
-}
-
-// GEMV operand: abc[r][d*16 + j] = A[r, d], in the per-thread A scratch.
-static float *bcast_rows(const float *a, long rs, long cs, size_t m, size_t k) {
-    size_t per_band = ep_cmul(k, 16);
-    float *abc = apack_scratch<float>(ep_cmul(ep_cmul(m, per_band), sizeof(float)));
-    if (!abc) return NULL;
-    for (size_t r = 0; r < m; r++)
-        for (size_t d = 0; d < k; d++) {
-            float32x4_t v = vdupq_n_f32(a[(long)r * rs + (long)d * cs]);
-            float32x4x4_t q = {{v, v, v, v}};
-            vst1q_f32_x4(abc + r * per_band + d * 16, q);
-        }
-    return abc;
 }
 
 // Pack super-tiles [t0, t1) of B into consecutive band pairs at dst.
@@ -581,30 +345,27 @@ static int run_panels(float *dst, long dst_cs, long dst_rs, const float *a, long
     return 0;
 }
 
-int gemm_sme_f32_run(size_t m, size_t n, size_t k, float *dst, long dst_cs, long dst_rs,
-                     int read_dst, const float *lhs, long lhs_cs, long lhs_rs, const float *rhs,
-                     long rhs_cs, long rhs_rs, float alpha, float beta, const ep_desc_f32 *ep) {
+// Packed-B core, defined below; the unpacked driver ends in it.
+static int run_packed_core(size_t m, size_t n, size_t k, float *dst, long dst_cs, long dst_rs,
+                           int read_dst, const float *lhs, long lhs_cs, long lhs_rs,
+                           const float *b_pack, float alpha, float beta, const ep_desc_f32 *ep);
+
+static int run_core(size_t m, size_t n, size_t k, float *dst, long dst_cs, long dst_rs,
+                    int read_dst, const float *lhs, long lhs_cs, long lhs_rs, const float *rhs,
+                    long rhs_cs, long rhs_rs, float alpha, float beta, const ep_desc_f32 *ep) {
     if (m == 0 || n == 0) return 0;
     if (!read_dst) alpha = 0.0f;
 
     size_t m_tiles = (m + 31) / 32;
     size_t per_tile = ep_cmul(k, 16);
 
-    if (m <= GEMV_MAXR && dst_cs == 1 && rhs_cs == 1 && rhs_rs > 0) {
+    if (m <= GEMV_ROWS_MAX && dst_cs == 1 && rhs_cs == 1 && rhs_rs > 0) {
         // Row-major B: the GEMV reads it in place, nothing to pack.
-        float *abc = bcast_rows(lhs, lhs_rs, lhs_cs, m, k);
-        if (!abc) return -1;
-        size_t n_tiles = (n + 31) / 32, G_CHUNK = 8, g_chunks = (n_tiles + G_CHUNK - 1) / G_CHUNK;
-        if (ep_flops(m, n, k) < (1u << 21) || g_chunks < 3) {
-            run_gemv_rm(dst, dst_rs, abc, m, rhs, rhs_rs, n, k, 0, n_tiles, alpha, beta, read_dst,
-                        ep);
-            return 0;
-        }
-        dispatch_apply(g_chunks, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t ci) {
-          size_t nt0 = ci * G_CHUNK, nt1 = nt0 + G_CHUNK < n_tiles ? nt0 + G_CHUNK : n_tiles;
-          run_gemv_rm(dst, dst_rs, abc, m, rhs + nt0 * 32, rhs_rs, n, k, nt0, nt1, alpha, beta,
-                      read_dst, ep);
-        });
+        GemvRows<float> rows;
+        if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<float>)) return -1;
+        FloatRows<float, ep_desc_f32> out(dst, dst_rs, n, alpha, beta, read_dst, ep);
+        gemv_rowb_run<FA>(out, rows, m, rhs, rhs_rs, n, k, 2 * ((n + 31) / 32), 16,
+                          ep_flops(m, n, k) >= (1u << 21));
         return 0;
     }
 
@@ -684,7 +445,7 @@ int gemm_sme_f32_run(size_t m, size_t n, size_t k, float *dst, long dst_cs, long
 #undef PACKA_SMALL
 
     // Build B inside the parallel GEMM rather than packing it all first.
-    if (m > GEMV_MAXR && ep_flops(m, n, k) >= (1u << 21)) {
+    if (m > GEMV_ROWS_MAX && ep_flops(m, n, k) >= (1u << 21)) {
         if (use_cols(m, n, ep_cmul(ep_cmul(m, k), sizeof(float))))
             return run_cols(dst, dst_cs, dst_rs, lhs, lhs_rs, lhs_cs, m, n, k, alpha, beta,
                             read_dst, rhs, rhs_rs, rhs_cs, ep);
@@ -697,8 +458,8 @@ int gemm_sme_f32_run(size_t m, size_t n, size_t k, float *dst, long dst_cs, long
     if (!b_pack) return -1;
     gemm_sme_f32_packb(b_pack, rhs, n, k, rhs_rs, rhs_cs);
 
-    int rc = gemm_sme_f32_run_packed(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs,
-                                     b_pack, alpha, beta, ep);
+    int rc = run_packed_core(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, b_pack,
+                             alpha, beta, ep);
     free(b_pack);
     return rc;
 }
@@ -718,9 +479,9 @@ void gemm_sme_f32_packb(float *b_pack, const float *rhs, size_t n, size_t k, lon
 // Packed-B f32 GEMM: caller supplies B pre-packed via gemm_sme_f32_packb, so only
 // A is packed per call. No run_small arm -- that one reads B straight from a
 // row-major rhs, which a prepacked panel is not.
-int gemm_sme_f32_run_packed(size_t m, size_t n, size_t k, float *dst, long dst_cs, long dst_rs,
-                            int read_dst, const float *lhs, long lhs_cs, long lhs_rs,
-                            const float *b_pack, float alpha, float beta, const ep_desc_f32 *ep) {
+static int run_packed_core(size_t m, size_t n, size_t k, float *dst, long dst_cs, long dst_rs,
+                           int read_dst, const float *lhs, long lhs_cs, long lhs_rs,
+                           const float *b_pack, float alpha, float beta, const ep_desc_f32 *ep) {
     if (m == 0 || n == 0) return 0;
     if (!read_dst) alpha = 0.0f;
     size_t m_tiles = (m + 31) / 32;
@@ -734,21 +495,11 @@ int gemm_sme_f32_run_packed(size_t m, size_t n, size_t k, float *dst, long dst_c
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
     int big = ep_flops(m, n, k) >= (1u << 21);
-    if (m <= GEMV_MAXR && dst_cs == 1) {
-        float *abc = bcast_rows(lhs, lhs_rs, lhs_cs, m, k);
-        if (!abc) return -1;
-        size_t G_CHUNK = 4; // tiles per chunk
-        size_t g_chunks = (n_tiles + G_CHUNK - 1) / G_CHUNK;
-        if (!big || g_chunks < 3) {
-            run_gemv(dst, dst_rs, abc, m, b_pack, n, k, 0, n_tiles, alpha, beta, read_dst, ep);
-            return 0;
-        }
-        dispatch_apply(g_chunks, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t ci) {
-          size_t nt0 = ci * G_CHUNK;
-          size_t nt1 = nt0 + G_CHUNK < n_tiles ? nt0 + G_CHUNK : n_tiles;
-          run_gemv(dst, dst_rs, abc, m, b_pack + 2 * nt0 * per_tile, n, k, nt0, nt1, alpha, beta,
-                   read_dst, ep);
-        });
+    if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
+        GemvRows<float> rows;
+        if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<float>)) return -1;
+        FloatRows<float, ep_desc_f32> out(dst, dst_rs, n, alpha, beta, read_dst, ep);
+        gemv_packed_run<FA>(out, rows, m, b_pack, k, 2 * n_tiles, 8, big);
         return 0;
     }
 
@@ -812,6 +563,26 @@ int gemm_sme_f32_run_packed(size_t m, size_t n, size_t k, float *dst, long dst_c
 #undef PACKA_RANGE
     free(a_pack);
     return 0;
+}
+
+// A trailing gelu/silu/sigmoid/tanh runs as a NEON pass after either driver
+// (neon_act.h).
+int gemm_sme_f32_run(size_t m, size_t n, size_t k, float *dst, long dst_cs, long dst_rs,
+                     int read_dst, const float *lhs, long lhs_cs, long lhs_rs, const float *rhs,
+                     long rhs_cs, long rhs_rs, float alpha, float beta, const ep_desc_f32 *ep) {
+    return na_run(dst, m, n, dst_rs, dst_cs, ep, [&](const ep_desc_f32 *kep) {
+        return run_core(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, rhs, rhs_cs,
+                        rhs_rs, alpha, beta, kep);
+    });
+}
+
+int gemm_sme_f32_run_packed(size_t m, size_t n, size_t k, float *dst, long dst_cs, long dst_rs,
+                            int read_dst, const float *lhs, long lhs_cs, long lhs_rs,
+                            const float *b_pack, float alpha, float beta, const ep_desc_f32 *ep) {
+    return na_run(dst, m, n, dst_rs, dst_cs, ep, [&](const ep_desc_f32 *kep) {
+        return run_packed_core(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, b_pack,
+                               alpha, beta, kep);
+    });
 }
 
 // Row-major C = nodes(beta*A@B), B pre-packed, plus each finished row's sum and

@@ -78,12 +78,12 @@ matching f16).
   tanh, softplus, mish, elu, selu, hardswish, hardsigmoid, softsign; unary abs,
   neg, sign, square, sqrt, rsqrt, recip, exp, log; clamp. Full op parity across
   f16/bf16/f32/f64 and i8/i16→f32 dequant (bf16 runs the graph in f32, then
-  rounds). On the 16-bit paths a trailing gelu/silu/sigmoid/tanh runs as a NEON
-  pass after the kernel, since streaming mode is slow at it (ARCHITECTURE.md
-  §2.5). A leading per-column bias folds into the accumulator. `.beta(b)` scales
-  the product; `.col_major_output()` stores C column-major (its builder has no
-  `run_reduce`/`run_softmax`, which need whole rows). `epilogue_map` is
-  the non-fused escape hatch.
+  rounds). A trailing gelu/silu/sigmoid/tanh runs as a NEON pass after the
+  kernel, since streaming mode is slow at it (ARCHITECTURE.md §2.5). A leading
+  per-column bias folds into the accumulator. `.beta(b)` scales the product;
+  `.col_major_output()` stores C column-major (its builder has no
+  `run_reduce`/`run_softmax`, which need whole rows). `epilogue_map` is the
+  non-fused escape hatch.
 - **Strided GEMM** — `gemm_{f16,bf16,f32,f64,i8,i16}`: `C = αC + β(A @ B)` with
   per-matrix row/col strides. Strides encode transpose, column-major, and
   accumulate-into-C.
@@ -222,8 +222,7 @@ CPU/SME dispatch is sub-µs until the math shows up (~128³). GPU's floor is ~19
 µs of command-buffer + `waitUntilCompleted`; ANE's is ~60–80 µs. At
 `1×4096×4096` (one row, resident B) it is bandwidth: packed SME beats both
 Accelerate and a round-trip MPS GEMM. At `1×1024×1024` B is cache-resident and
-the packed f32 GEMV is bound by the one SME unit's FMLA rate (ARCHITECTURE.md
-§2.8); a row-major B that was not pre-packed runs it in ~7 µs.
+the call is bound by the rate the one SME unit loads it (ARCHITECTURE.md §2.8).
 
 **Flash attention** (`examples/attention`, `m×n×d`). vs materialized is a
 footprint win (`O(m·d + n·d + n·dv)`), not a speed win, until 4096²:

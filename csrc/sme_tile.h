@@ -453,6 +453,20 @@ SME_INLINE void quad_store_raw(Acc *dst, long dst_cs, long dst_rs, size_t m0, si
     }
 }
 
+// Loads `bytes` bytes at p, four vectors at a time, and drops the result. An
+// operand's lines are usually fresh from the calling core, and the unit's first
+// read of each waits on that core (~0.15 us over 768 bytes, ~0.37 us over 3 KB when
+// met one by one inside a loop); loading them all up front overlaps the waits. The
+// last load is predicated to the end. The library's own producers store with STNP
+// (neon_act.h), which leaves nothing to wait on.
+SME_INLINE void sme_touch(const void *p, size_t bytes) __arm_streaming {
+    for (uint64_t o = 0; o < (uint64_t)bytes; o += 4 * svcntb())
+        __asm__ volatile(
+            "whilelt pn8.b, %0, %1, vlx4\n\tld1b {z0.b-z3.b}, pn8/z, [%2, %0]" ::"r"(o),
+            "r"((uint64_t)bytes), "r"(p)
+            : "z0", "z1", "z2", "z3", "p8", "cc", "memory");
+}
+
 // Per-thread reusable A-pack scratch (no per-call malloc/free on the serial
 // small/medium paths), one per element type per TU. Grows monotonically, lives
 // for the thread's lifetime.

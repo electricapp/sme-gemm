@@ -165,7 +165,12 @@ pub fn gemm_bf16(
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if sme_worth_it(m, n, k) {
         let b16b16 = accum.is_bf16() && caps().sme_b16b16;
-        let _busy = crate::warm::busy("gemm_sme_b16b16_run", m, n, k);
+        let name = if b16b16 {
+            "gemm_sme_b16b16_run"
+        } else {
+            "gemm_sme_bf16f32_run"
+        };
+        let _busy = crate::warm::busy(name, m, n, k);
         // SAFETY: see `gemm_f16`. bf16 is a transparent u16.
         let rc = unsafe {
             if b16b16 {
@@ -289,7 +294,7 @@ pub fn matmul_bf16_packed(a: &[bf16], packed: &Packed<bf16>, c: &mut [bf16], m: 
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if packed.sme {
-        let _busy = crate::warm::busy("gemm_sme_b16b16_packb", 0, n, k);
+        let _busy = crate::warm::busy("gemm_sme_b16b16_run_packed", m, n, k);
         // SAFETY: `packed.data` was produced by `gemm_sme_b16b16_packb` for
         // these (n, k); a / c are row-major m*k / m*n.
         let rc = unsafe {

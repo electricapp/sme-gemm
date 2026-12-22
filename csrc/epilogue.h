@@ -15,8 +15,9 @@
 // epilogue" and the kernel takes its original fast path unchanged. For f16/bf16
 // the row/col/tensor operands are in T (f16/bf16); for the i8 dequant path
 // everything is f32 (post-dequant domain). ACT reuses the activation menu
-// (ReLU exact; GELU/SiLU/tanh/sigmoid all via one in-register rational tanh,
-// ~4e-2 worst-case vs libm -- see the cross-path divergence note below).
+// (ReLU exact; the transcendental kinds to a few ULP of the compute type). A
+// trailing GELU/SiLU/tanh/sigmoid usually never reaches the kernel: na_run
+// (neon_act.h) takes it off the graph and runs it over the stored output.
 // The bf16 GEMM accumulates in bf16 (B16B16 MOPA) but its fused EPILOGUE runs
 // the entire op-graph in f32 (upcast acc + operands, compute, round to bf16),
 // so bf16 has the SAME full op set as f16/f32 (incl. div/sqrt/transcendentals).
@@ -50,16 +51,14 @@
 //
 // FUNCTION FAMILIES (per dtype: f16, bf16, f32, f64; + the i8/i16 dequant path):
 //
-//   ep_apply_nodes_scalar_{f16,bf16,f32,f64,dq}(nodes, n, x, i, j) -> scalar
+//   ep_apply_nodes_scalar_{f16,bf16,f32,f64}(nodes, n, x, i, j) -> scalar
 //       Walk the whole graph for ONE cell, in scalar f32 (f64 for the f64 path).
 //       Used by the strided / general / col-major-with-TENSOR store paths where a
-//       vectorized slice is not available, and by the dequant cells.
-//
-//   ep_apply_nodes_f32(p, pst, x, ...) -> vector
-//       Walk the whole graph for ONE f32 vector slice: the i8/i16 dequant stores.
+//       vectorized slice is not available.
 //
 //   ep_store_rowmajor<E> / ep_store_colmajor<E> / ep_store_row<E>   (epilogue_tile.h)
-//       The NODE-MAJOR register-resident store of every f16/bf16/f32/f64 kernel:
+//       The NODE-MAJOR register-resident store of every kernel, the integer
+//       ones' dequantized f32 included:
 //       read a block of 4 rows or columns of the live ZA tile into Z registers,
 //       dispatch each op-graph node ONCE across the block (invariant operands
 //       hoisted), and store. Dispatching per slice instead, through an
@@ -82,15 +81,9 @@
 //       evaluator section header). They are reserved for those rare paths where
 //       accuracy beats speed; never route a hot store through them.
 //
-// DEQUANT CELL HELPERS (i8->i32 and i16->i64 quantized paths):
-//   ep_dequant_cell      - scale an i32 accumulator into f32 (per-tensor or per-N
-//                          scale_n), then run the op-graph.
-//   ep_dequant_cell_i64  - same for an i64 (i16 SMOPA) accumulator; the i64->f32
-//                          narrowing may lose precision past the 24-bit mantissa.
-//
 // FILES. This header holds the enums, EpNode/ep_desc* structs and the shared
 // macros; the evaluators live in the parts it includes at the bottom:
-//   epilogue_scalar.h  ep_act_scalar*, ep_apply_nodes_scalar_*, dequant cells
+//   epilogue_scalar.h  ep_act_scalar*, ep_apply_nodes_scalar_*
 //   epilogue_f16.h     ep_*_f16
 //   epilogue_f32.h     ep_*_f32; the vector transcendentals live here
 //   epilogue_f64.h     ep_*_f64
@@ -266,8 +259,8 @@ typedef struct {
 static svfloat32_t ep_exp_f32(svbool_t p32, svfloat32_t x) __arm_streaming;
 static svfloat32_t ep_log_f32(svbool_t p32, svfloat32_t x) __arm_streaming;
 static svfloat32_t ep_softplus_f32(svbool_t p32, svfloat32_t x) __arm_streaming;
-static svfloat32_t ep_act_rational_f32(svbool_t p32, svfloat32_t x, int act,
-                                       float alpha) __arm_streaming;
+static svfloat32_t ep_act_call_f32(svbool_t p32, svfloat32_t x, int act,
+                                   float alpha) __arm_streaming;
 
 // Order matters: each part uses the ones before it.
 // clang-format off

@@ -23,6 +23,7 @@
 #include <type_traits>
 
 #include "epilogue.h"
+#include "gemv.h"
 #include "neon_act.h"
 #include "pack.h"
 #include "panel_ring.h"
@@ -237,231 +238,39 @@ static inline void run_narrow_rowmajor(T *dst, long dst_cs, long dst_rs, const T
                                alpha, beta, read_dst, ep);
 }
 
-// m == 1: SME2 multi-vector FMLA into ZA vector groups (4 depths per op) instead
-// of MOPA, which wastes 31/32 of its work on one row. Each op multiplies four
-// depths of a tile by four broadcast A values: with `a` (rows a_rs apart,
-// contiguous in depth) they come from one 16-byte replicating load and four
-// lane DUPs, else from `abc`, A broadcast [k][32] -- the same values either
-// way, and building `abc` costs a k*64-byte write and re-read a row. b_pack
-// points at tile nt_lo.
-#define GEMV_T 4
-#define GEMV_MAXR 4 // rows; past this the MOPA path does fewer ZA ops
-#define GEMV_DUP4(q)                                                                               \
-    svcreate4(svdup_lane((q), 0), svdup_lane((q), 1), svdup_lane((q), 2), svdup_lane((q), 3))
-#define GEMV_A(r, d, pc_)                                                                          \
-    (a ? GEMV_DUP4(svld1rq(svwhilelt_b16((uint64_t)(d), (uint64_t)k), a + (long)(r) * a_rs + (d))) \
-       : svld1_x4((pc_), abc + (r) * per_tile + (d) * 32))
-template <class T>
-__arm_locally_streaming __arm_new("za") static void run_gemv(T *dst, long dst_rs, const T *abc,
-                                                             const T *a, long a_rs, size_t rows,
-                                                             const T *b_pack, size_t n, size_t k,
-                                                             size_t nt_lo, size_t nt_hi,
-                                                             float alpha, float beta, int read_dst,
-                                                             const ep_desc16 *ep) {
-    svbool_t p16 = svptrue_b16();
-    svcount_t pn = svptrue_c16();
-    const Vec<T> va = Sve<T>::dup((T)alpha);
-    const Vec<T> vb = Sve<T>::dup((T)beta);
-    int has_ep = ep && ep->n_nodes > 0;
-    int pure = (beta == 1.0f && !read_dst && !has_ep);
-    const EpNode *nodes = has_ep ? ep->nodes : NULL;
-    uint32_t n_nodes = has_ep ? ep->n_nodes : 0;
-    size_t per_tile = ep_cmul(k, 32); // also the stride between abc rows
-    size_t kfull = k & ~(size_t)3;
-    // K tail: predicated loads zero the dead depths.
-    svcount_t pt = svwhilelt_c16((uint64_t)0, (uint64_t)((k - kfull) * 32), 4);
-    for (size_t nt = nt_lo; nt < nt_hi; nt += GEMV_T) {
-        size_t T_ = nt_hi - nt < GEMV_T ? nt_hi - nt : GEMV_T;
-        const T *b = b_pack + (nt - nt_lo) * per_tile;
-        svzero_za();
-        if (T_ == GEMV_T) {
-            for (size_t d = 0; d < kfull; d += 4) {
-                auto B0 = svld1_x4(pn, b + d * 32);
-                auto B1 = svld1_x4(pn, b + per_tile + d * 32);
-                auto B2 = svld1_x4(pn, b + 2 * per_tile + d * 32);
-                auto B3 = svld1_x4(pn, b + 3 * per_tile + d * 32);
-                for (size_t r = 0; r < rows; r++) {
-                    auto A = GEMV_A(r, d, pn);
-                    uint32_t w = (uint32_t)(4 * r);
-                    svmla_za16_vg1x4(w, B0, A);
-                    svmla_za16_vg1x4(w + 1, B1, A);
-                    svmla_za16_vg1x4(w + 2, B2, A);
-                    svmla_za16_vg1x4(w + 3, B3, A);
-                }
-            }
-        } else {
-            // Depth-outer so a row's A tuple serves all T tiles; each group
-            // still accumulates its depths in order, as before.
-            for (size_t d = 0; d < kfull; d += 4) {
-                auto B0 = svld1_x4(pn, b + d * 32), B1 = B0, B2 = B0;
-                if (T_ > 1) B1 = svld1_x4(pn, b + per_tile + d * 32);
-                if (T_ > 2) B2 = svld1_x4(pn, b + 2 * per_tile + d * 32);
-                for (size_t r = 0; r < rows; r++) {
-                    auto A = GEMV_A(r, d, pn);
-                    uint32_t w = (uint32_t)(4 * r);
-                    svmla_za16_vg1x4(w, B0, A);
-                    if (T_ > 1) svmla_za16_vg1x4(w + 1, B1, A);
-                    if (T_ > 2) svmla_za16_vg1x4(w + 2, B2, A);
-                }
-            }
-        }
-        if (kfull < k)
-            for (size_t t = 0; t < T_; t++) {
-                auto B = svld1_x4(pt, b + t * per_tile + kfull * 32);
-                for (size_t r = 0; r < rows; r++)
-                    svmla_za16_vg1x4((uint32_t)(4 * r + t), B, GEMV_A(r, kfull, pt));
-            }
-        for (size_t r = 0; r < rows; r++)
-            for (size_t t = 0; t < T_; t++) {
-                size_t n0 = (nt + t) * 32;
-                size_t ncols = n - n0 < 32 ? n - n0 : 32;
-                svbool_t pst = svwhilelt_b16((uint64_t)0, (uint64_t)ncols);
-                auto q = za_group<T>((uint32_t)(4 * r + t));
-                Vec<T> acc = svadd_x(p16, svadd_x(p16, svget4(q, 0), svget4(q, 1)),
-                                     svadd_x(p16, svget4(q, 2), svget4(q, 3)));
-                T *out = dst + (long)r * dst_rs + n0;
-                if (pure) {
-                    svst1(pst, out, acc);
-                } else if (has_ep) {
-                    ep_store_row(p16, pst, pst, out, acc, vb, va, read_dst, nodes, n_nodes, r, n0);
-                } else {
-                    store_slice(p16, pst, out, acc, vb, read_dst, va);
-                }
-            }
-    }
-}
-#undef GEMV_A
-#undef GEMV_DUP4
+// The GEMV kernels' f16/bf16 output: row-major C = nodes(alpha*C + beta*acc), one
+// 32-column tile per band.
+template <class T> struct HalfRows {
+    using S = T;
+    static constexpr size_t kVecs = 1;
+    T *dst;
+    long rs;
+    size_t n;
+    T alpha, beta;
+    int read_dst;
+    const ep_desc16 *ep;
+    GemvStore how;
 
-// Row-major-B GEMV read in place (`b_rm` is column nt_lo*32, row stride b_rs).
-// One load is four tiles at one depth, so it takes the tuple-by-vector FMLA,
-// which issues ~25% faster than run_gemv's tuple-by-tuple form; group (r, g, p)
-// holds tile group g's depth phase p. Loads go depth-major across the pass's
-// tile groups: down one group at a power-of-two stride every load hits the same
-// L2 bank (1.8x slower, measured). Each tile still sums its four depth phases in
-// run_gemv's order, so the two agree bit for bit.
-//
-// One pass's accumulate, inlined per row count so the row loops unroll and A
-// stays in registers (a runtime count spills). BG = 4 / rows tile groups.
-template <class T>
-SME_INLINE void gemv_rm_acc(size_t rows, const T *b, long b_rs, const T *abc, size_t per_tile,
-                            size_t k, size_t G, svcount_t pc0, svcount_t pc1, svcount_t pc2,
-                            svcount_t pc3) __arm_streaming __arm_inout("za") {
-    svbool_t p16 = svptrue_b16();
-    svcount_t pn = svptrue_c16();
-    size_t BG = 4 / rows, kfull = k & ~(size_t)3;
-#define GEMV_FMLA(r, p, a_)                                                                        \
-    if (rows > (r)) {                                                                              \
-        uint32_t w = (uint32_t)(4 * (r) * BG + (p));                                               \
-        svmla_za16_vg1x4(w, B0, a_);                                                               \
-        if (G > 1) svmla_za16_vg1x4(w + 4, B1, a_);                                                \
-        if (G > 2) svmla_za16_vg1x4(w + 8, B2, a_);                                                \
-        if (G > 3) svmla_za16_vg1x4(w + 12, B3, a_);                                               \
-    }
-#define GEMV_ROW(p, row, AV)                                                                       \
-    {                                                                                              \
-        auto B0 = svld1_x4(pc0, (row)), B1 = B0, B2 = B0, B3 = B0;                                 \
-        if (G > 1) B1 = svld1_x4(pc1, (row) + 128);                                                \
-        if (G > 2) B2 = svld1_x4(pc2, (row) + 256);                                                \
-        if (G > 3) B3 = svld1_x4(pc3, (row) + 384);                                                \
-        GEMV_FMLA(0, p, AV(0))                                                                     \
-        GEMV_FMLA(1, p, AV(1))                                                                     \
-        GEMV_FMLA(2, p, AV(2))                                                                     \
-        GEMV_FMLA(3, p, AV(3))                                                                     \
-    }
-    size_t d = 0;
-    for (; d < kfull; d += 4) {
-        const T *b0 = b + (long)d * b_rs;
-        auto A0 = svld1_x4(pn, abc + d * 32), A1 = A0, A2 = A0, A3 = A0;
-        if (rows > 1) A1 = svld1_x4(pn, abc + per_tile + d * 32);
-        if (rows > 2) A2 = svld1_x4(pn, abc + 2 * per_tile + d * 32);
-        if (rows > 3) A3 = svld1_x4(pn, abc + 3 * per_tile + d * 32);
-#define AV0(r) svget4(A##r, 0)
-#define AV1(r) svget4(A##r, 1)
-#define AV2(r) svget4(A##r, 2)
-#define AV3(r) svget4(A##r, 3)
-        GEMV_ROW(0, b0, AV0)
-        GEMV_ROW(1, b0 + b_rs, AV1)
-        GEMV_ROW(2, b0 + 2 * b_rs, AV2)
-        GEMV_ROW(3, b0 + 3 * b_rs, AV3)
-#undef AV0
-#undef AV1
-#undef AV2
-#undef AV3
-    }
-#define AVT(r) svld1(p16, abc + (r) * per_tile + d * 32)
-    for (; d < k; d++)
-        GEMV_ROW(d - kfull, b + (long)d * b_rs, AVT)
-#undef AVT
-#undef GEMV_ROW
-#undef GEMV_FMLA
-}
+    HalfRows(T *dst_, long rs_, size_t n_, float alpha_, float beta_, int read_dst_,
+             const ep_desc16 *ep_)
+        : dst(dst_), rs(rs_), n(n_), alpha((T)alpha_), beta((T)beta_), read_dst(read_dst_), ep(ep_),
+          how(gemv_store(beta_, read_dst_, ep_)) {}
 
-template <class T>
-__arm_locally_streaming __arm_new("za") static void run_gemv_rm(
-    T *dst, long dst_rs, const T *abc, size_t rows, const T *b_rm, long b_rs, size_t n, size_t k,
-    size_t nt_lo, size_t nt_hi, float alpha, float beta, int read_dst) {
-    svbool_t p16 = svptrue_b16();
-    const Vec<T> va = Sve<T>::dup((T)alpha);
-    const Vec<T> vb = Sve<T>::dup((T)beta);
-    int pure = (beta == 1.0f && !read_dst);
-    size_t per_tile = ep_cmul(k, 32); // the stride between abc rows
-    size_t BG = 4 / rows;             // tile groups (128 columns) per pass
-    for (size_t nt = nt_lo; nt < nt_hi; nt += 4 * BG) {
-        size_t G = (nt_hi - nt + 3) / 4 < BG ? (nt_hi - nt + 3) / 4 : BG;
-        const T *b = b_rm + (nt - nt_lo) * 32;
-        svcount_t pc0 = svwhilelt_c16((uint64_t)nt * 32, (uint64_t)n, 4);
-        svcount_t pc1 = svwhilelt_c16((uint64_t)nt * 32 + 128, (uint64_t)n, 4);
-        svcount_t pc2 = svwhilelt_c16((uint64_t)nt * 32 + 256, (uint64_t)n, 4);
-        svcount_t pc3 = svwhilelt_c16((uint64_t)nt * 32 + 384, (uint64_t)n, 4);
-        svzero_za();
-        if (rows == 1)
-            gemv_rm_acc(1, b, b_rs, abc, per_tile, k, G, pc0, pc1, pc2, pc3);
-        else if (rows == 2)
-            gemv_rm_acc(2, b, b_rs, abc, per_tile, k, G, pc0, pc1, pc2, pc3);
-        else if (rows == 3)
-            gemv_rm_acc(3, b, b_rs, abc, per_tile, k, G, pc0, pc1, pc2, pc3);
+    SME_INLINE bool scales() const __arm_streaming { return how != GemvStore::Plain; }
+
+    SME_INLINE void store(size_t r, size_t n0, Vec<T> va, Vec<T> vb, Vec<T> acc) const
+        __arm_streaming {
+        svbool_t p16 = svptrue_b16();
+        svbool_t pst = svwhilelt_b16((uint64_t)n0, (uint64_t)n);
+        T *out = dst + (long)r * rs + n0;
+        if (how == GemvStore::Plain)
+            svst1(pst, out, acc);
+        else if (how == GemvStore::Graph)
+            ep_store_row(p16, pst, pst, out, acc, vb, va, read_dst, ep->nodes, ep->n_nodes, r, n0);
         else
-            gemv_rm_acc(4, b, b_rs, abc, per_tile, k, G, pc0, pc1, pc2, pc3);
-        for (size_t r = 0; r < rows; r++)
-            for (size_t g = 0; g < G; g++) {
-                uint32_t w = (uint32_t)(4 * (r * BG + g));
-                auto Q0 = za_group<T>(w), Q1 = za_group<T>(w + 1);
-                auto Q2 = za_group<T>(w + 2), Q3 = za_group<T>(w + 3);
-                size_t ntg = nt + 4 * g, T_ = nt_hi - ntg < 4 ? nt_hi - ntg : 4;
-            // Tile i = its four phase partials, summed in run_gemv's order.
-#define GEMV_ST(i)                                                                                 \
-    if (i < T_) {                                                                                  \
-        size_t n0 = (ntg + i) * 32;                                                                \
-        svbool_t pst = svwhilelt_b16((uint64_t)0, (uint64_t)(n - n0 < 32 ? n - n0 : 32));          \
-        Vec<T> acc = svadd_x(p16, svadd_x(p16, svget4(Q0, i), svget4(Q1, i)),                      \
-                             svadd_x(p16, svget4(Q2, i), svget4(Q3, i)));                          \
-        T *out = dst + (long)r * dst_rs + n0;                                                      \
-        if (pure)                                                                                  \
-            svst1(pst, out, acc);                                                                  \
-        else                                                                                       \
-            store_slice(p16, pst, out, acc, vb, read_dst, va);                                     \
+            store_slice(p16, pst, out, acc, vb, read_dst, va);
     }
-                GEMV_ST(0)
-                GEMV_ST(1)
-                GEMV_ST(2)
-                GEMV_ST(3)
-#undef GEMV_ST
-            }
-    }
-}
-
-// abc[d*32 + j] = A[0, d]. Stored non-temporally: the GEMV kernel reads it
-// next, and lines this core stored normally stall the SME unit's first read of
-// each (neon_act.h); 0.93 -> 0.69 us for a 65x384 GEMV on M5.
-template <class T> static void bcast_row(T *abc, const T *a, long lhs_cs, size_t k) {
-    const uint16_t *src = (const uint16_t *)a;
-    for (size_t d = 0; d < k; d++) {
-        float16x8_t v = vreinterpretq_f16_u16(vdupq_n_u16(src[(long)d * lhs_cs]));
-        na_stnp16(abc + d * 32, v, v);
-        na_stnp16(abc + d * 32 + 16, v, v);
-    }
-}
+};
 
 // =============================================================================
 // streaming_tiles: the SME hot loop. Computes the tile-blocked GEMM + epilogue for
@@ -882,30 +691,11 @@ static int run_packed_core(size_t m, size_t n, size_t k, uint16_t *dst, long dst
     T *d = (T *)dst;
 
     int big = ep_flops(m, n, k) >= (1u << 21);
-    if (m <= GEMV_MAXR && dst_cs == 1) {
-        // Rows contiguous in depth feed the kernel directly; others are
-        // broadcast into `abc` first.
-        const T *ar = lhs_cs == 1 ? a : NULL;
-        T *abc = NULL;
-        if (!ar) {
-            abc = apack_scratch<T>(ep_cmul(ep_cmul(m, per_tile), sizeof(T)));
-            if (!abc) return -1;
-            for (size_t r = 0; r < m; r++)
-                bcast_row(abc + r * per_tile, a + (long)r * lhs_rs, lhs_cs, k);
-        }
-        size_t G_CHUNK = 4; // tiles per chunk
-        size_t g_chunks = (n_tiles + G_CHUNK - 1) / G_CHUNK;
-        if (!big || g_chunks < 3) {
-            run_gemv(d, dst_rs, abc, ar, lhs_rs, m, bp, n, k, 0, n_tiles, alpha, beta, read_dst,
-                     ep);
-            return 0;
-        }
-        dispatch_apply(g_chunks, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t ci) {
-          size_t nt0 = ci * G_CHUNK;
-          size_t nt1 = nt0 + G_CHUNK < n_tiles ? nt0 + G_CHUNK : n_tiles;
-          run_gemv(d, dst_rs, abc, ar, lhs_rs, m, bp + nt0 * per_tile, n, k, nt0, nt1, alpha, beta,
-                   read_dst, ep);
-        });
+    if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
+        GemvRows<T> rows;
+        if (!gemv_rows(&rows, a, lhs_rs, lhs_cs, m, k, apack_scratch<T>)) return -1;
+        HalfRows<T> out(d, dst_rs, n, alpha, beta, read_dst, ep);
+        gemv_packed_run<Mopa<T, T>>(out, rows, m, bp, k, n_tiles, 4, big);
         return 0;
     }
 
@@ -1055,13 +845,10 @@ static int run_packed(size_t m, size_t n, size_t k, uint16_t *dst, long dst_cs, 
                       int read_dst, const uint16_t *lhs, long lhs_cs, long lhs_rs,
                       const uint16_t *b_pack, uint16_t alpha_bits, uint16_t beta_bits,
                       const ep_desc16 *ep) {
-    ep_desc16 rest;
-    uint32_t act = (dst_cs != 1 && dst_rs != 1) ? EP_ACT_NONE : na_split(ep, &rest);
-    const ep_desc16 *kep = na_kernel_ep(ep, act, &rest);
-    int rc = run_packed_core<T>(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs, b_pack,
-                                alpha_bits, beta_bits, kep);
-    if (rc == 0 && act) na_post(dst, m, n, dst_rs, dst_cs, act, kBf16<T>);
-    return rc;
+    return na_run((T *)dst, m, n, dst_rs, dst_cs, ep, [&](const ep_desc16 *kep) {
+        return run_packed_core<T>(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs,
+                                  b_pack, alpha_bits, beta_bits, kep);
+    });
 }
 
 // Pack B once into a caller-allocated, zeroed buffer of half_packed_b_elems(n, k)
@@ -1250,7 +1037,7 @@ static int run_cols(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs, l
     return 0;
 }
 
-// m <= GEMV_MAXR with B not row-major (transposed, strided): each worker packs
+// m <= GEMV_ROWS_MAX with B not row-major (transposed, strided): each worker packs
 // its own N-chunk and runs the packed GEMV on it while it is in cache.
 template <class T>
 static int run_gemv_cols(T *dst, long dst_rs, const T *a, long lhs_rs, long lhs_cs, size_t m,
@@ -1261,17 +1048,15 @@ static int run_gemv_cols(T *dst, long dst_rs, const T *a, long lhs_rs, long lhs_
     size_t W = n_items < 12 ? n_items : 12;
     std::atomic<size_t> *cur;
     T *pool = (T *)ring_pool(1, ep_cmul(ep_cmul(W * G, per_tile), sizeof(T)), &cur);
-    T *abc = apack_scratch<T>(ep_cmul(ep_cmul(m, per_tile), sizeof(T)));
-    if (!pool || !abc) return -1;
-    for (size_t r = 0; r < m; r++)
-        bcast_row(abc + r * per_tile, a + (long)r * lhs_rs, lhs_cs, k);
+    GemvRows<T> rows;
+    if (!pool || !gemv_rows(&rows, a, lhs_rs, lhs_cs, m, k, apack_scratch<T>)) return -1;
+    HalfRows<T> out(dst, dst_rs, n, alpha, beta, read_dst, NULL);
     dispatch_apply(W, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t w) {
       T *bt = pool + w * G * per_tile;
       for (size_t i; (i = cur->fetch_add(1, std::memory_order_relaxed)) < n_items;) {
           size_t t0 = i * G, t1 = t0 + G < n_tiles ? t0 + G : n_tiles;
           pack_b_range(bt, b, rhs_rs, rhs_cs, n, k, t0, t1);
-          run_gemv(dst, dst_rs, abc, (const T *)NULL, 0, m, bt, n, k, t0, t1, alpha, beta, read_dst,
-                   (const ep_desc16 *)NULL);
+          gemv_packed<Mopa<T, T>>(out, rows, m, bt, k, t0, t1);
       }
     });
     return 0;
@@ -1284,26 +1069,16 @@ static int run(size_t m, size_t n, size_t k, uint16_t *dst, long dst_cs, long ds
     if (m == 0 || n == 0) return 0;
     size_t per_tile = ep_cmul(k, 32);
     int big = ep_flops(m, n, k) >= (1u << 21);
-    if (m <= GEMV_MAXR && dst_cs == 1 && rhs_cs == 1 && rhs_rs > 0) {
+    if (m <= GEMV_ROWS_MAX && dst_cs == 1 && rhs_cs == 1 && rhs_rs > 0) {
         // Row-major B: the GEMV reads it in place, nothing to pack.
         T *d = (T *)dst;
         const T *b = (const T *)rhs;
         float alpha = read_dst ? half_from_bits<T>(alpha_bits) : 0.0f;
         float beta = half_from_bits<T>(beta_bits);
-        T *abc = apack_scratch<T>(ep_cmul(ep_cmul(m, per_tile), sizeof(T)));
-        if (!abc) return -1;
-        for (size_t r = 0; r < m; r++)
-            bcast_row(abc + r * per_tile, (const T *)lhs + (long)r * lhs_rs, lhs_cs, k);
-        size_t n_tiles = (n + 31) / 32, G_CHUNK = 16, g_chunks = (n_tiles + G_CHUNK - 1) / G_CHUNK;
-        if (!big || g_chunks < 3) {
-            run_gemv_rm(d, dst_rs, abc, m, b, rhs_rs, n, k, 0, n_tiles, alpha, beta, read_dst);
-            return 0;
-        }
-        dispatch_apply(g_chunks, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t ci) {
-          size_t nt0 = ci * G_CHUNK, nt1 = nt0 + G_CHUNK < n_tiles ? nt0 + G_CHUNK : n_tiles;
-          run_gemv_rm(d, dst_rs, abc, m, b + nt0 * 32, rhs_rs, n, k, nt0, nt1, alpha, beta,
-                      read_dst);
-        });
+        GemvRows<T> rows;
+        if (!gemv_rows(&rows, (const T *)lhs, lhs_rs, lhs_cs, m, k, apack_scratch<T>)) return -1;
+        HalfRows<T> out(d, dst_rs, n, alpha, beta, read_dst, NULL);
+        gemv_rowb_run<Mopa<T, T>>(out, rows, m, b, rhs_rs, n, k, (n + 31) / 32, 16, big);
         return 0;
     }
     if (big) {
@@ -1311,7 +1086,7 @@ static int run(size_t m, size_t n, size_t k, uint16_t *dst, long dst_cs, long ds
         const T *a = (const T *)lhs, *b = (const T *)rhs;
         float alpha = read_dst ? half_from_bits<T>(alpha_bits) : 0.0f;
         float beta = half_from_bits<T>(beta_bits);
-        if (m <= GEMV_MAXR && dst_cs == 1)
+        if (m <= GEMV_ROWS_MAX && dst_cs == 1)
             return run_gemv_cols(d, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst, b,
                                  rhs_rs, rhs_cs);
         if (use_cols(m, n, ep_cmul(ep_cmul(m, k), sizeof(T))))
@@ -1419,21 +1194,17 @@ __arm_locally_streaming __arm_new("za") static void run_batched(size_t count, T 
 template <class T>
 static int run_batched_ep(size_t count, size_t m, size_t n, size_t k, uint16_t *dst,
                           const uint16_t *lhs, const uint16_t *rhs, const ep_desc16 *ep) {
-    ep_desc16 rest;
-    uint32_t act = na_split(ep, &rest);
-    const ep_desc16 *kep = na_kernel_ep(ep, act, &rest);
     if (count == 0 || m == 0 || n == 0) return 0;
-    int has_ep = kep && kep->n_nodes > 0;
-    const EpNode *nodes = has_ep ? kep->nodes : NULL;
-    uint32_t n_nodes = has_ep ? kep->n_nodes : 0;
     size_t n_tiles = (n + 31) / 32;
     // A scratch for one M-tile, rounded up to whole 32-deep transpose blocks.
     T *a_scr = apack_scratch<T>(ep_cmul(ep_cmul((k + 31) & ~(size_t)31, 32), sizeof(T)));
     if (!a_scr) return -1;
-    run_batched(count, (T *)dst, (const T *)lhs, (const T *)rhs, a_scr, m, n, k, n_tiles, nodes,
-                n_nodes);
-    if (act) na_post(dst, count * m, n, (long)n, 1, act, kBf16<T>);
-    return 0;
+    return na_run((T *)dst, count * m, n, (long)n, 1, ep, [&](const ep_desc16 *kep) {
+        int has_ep = kep && kep->n_nodes > 0;
+        run_batched(count, (T *)dst, (const T *)lhs, (const T *)rhs, a_scr, m, n, k, n_tiles,
+                    has_ep ? kep->nodes : NULL, has_ep ? kep->n_nodes : 0);
+        return 0;
+    });
 }
 
 #endif // SME_GEMM_HALF_H

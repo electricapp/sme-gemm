@@ -20,88 +20,6 @@
 
 using I16 = IntMopa<int16_t>;
 
-// m == 1: SME2 multi-vector SDOT into ZA64 vector groups instead of SMOPA;
-// see run_gemv in gemm_half.h. 8-column bands of 4-deep groups, two per
-// 16-wide tile; `abc` is [kp4][32]: A[4p..4p+3] repeated across the vector.
-// Past one row the SMOPA is cheaper.
-template <class Out>
-__arm_locally_streaming __arm_new("za") static void run_gemv(Out out, const int16_t *abc,
-                                                             const int16_t *b_pack, size_t n,
-                                                             size_t kp4, size_t nt_lo,
-                                                             size_t nt_hi) {
-    svbool_t p64 = svptrue_b64();
-    svbool_t p32 = svptrue_b32();
-    svcount_t pn = svptrue_c16();
-    size_t per_band = ep_cmul(kp4, 32);
-    size_t pfull = kp4 & ~(size_t)3;
-    svcount_t pt = svwhilelt_c16((uint64_t)0, (uint64_t)((kp4 - pfull) * 32), 4);
-    for (size_t nt = nt_lo; nt < nt_hi; nt += 2) {
-        size_t T = nt_hi - nt < 2 ? 2 : 4; // bands
-        const int16_t *b = b_pack + 2 * nt * per_band;
-        svzero_za();
-        if (T == 4) {
-            for (size_t p = 0; p < pfull; p += 4) {
-                svint16x4_t A = svld1_s16_x4(pn, abc + p * 32);
-                svdot_za64_s16_vg1x4(0, svld1_s16_x4(pn, b + p * 32), A);
-                svdot_za64_s16_vg1x4(1, svld1_s16_x4(pn, b + per_band + p * 32), A);
-                svdot_za64_s16_vg1x4(2, svld1_s16_x4(pn, b + 2 * per_band + p * 32), A);
-                svdot_za64_s16_vg1x4(3, svld1_s16_x4(pn, b + 3 * per_band + p * 32), A);
-            }
-        } else {
-            for (size_t t = 0; t < T; t++)
-                for (size_t p = 0; p < pfull; p += 4)
-                    svdot_za64_s16_vg1x4((uint32_t)t, svld1_s16_x4(pn, b + t * per_band + p * 32),
-                                         svld1_s16_x4(pn, abc + p * 32));
-        }
-        if (pfull < kp4) {
-            svint16x4_t A = svld1_s16_x4(pt, abc + pfull * 32);
-            for (size_t t = 0; t < T; t++)
-                svdot_za64_s16_vg1x4((uint32_t)t, svld1_s16_x4(pt, b + t * per_band + pfull * 32), A);
-        }
-        for (size_t t = 0; t < T; t += 2) {
-            size_t n0 = (nt + t / 2) * 16;
-            size_t nc = n - n0 < 16 ? n - n0 : 16;
-            svint64x4_t ql = svread_za64_s64_vg1x4((uint32_t)t);
-            svint64x4_t qh = svread_za64_s64_vg1x4((uint32_t)(t + 1));
-            svint64_t lo = svadd_x(p64, svadd_x(p64, svget4(ql, 0), svget4(ql, 1)),
-                                   svadd_x(p64, svget4(ql, 2), svget4(ql, 3)));
-            svint64_t hi = svadd_x(p64, svadd_x(p64, svget4(qh, 0), svget4(qh, 1)),
-                                   svadd_x(p64, svget4(qh, 2), svget4(qh, 3)));
-            if constexpr (std::is_same_v<Out, DequantOut>) {
-                const ep_dq_f32 *dq = out.dq;
-                svbool_t pst = svwhilelt_b32((uint32_t)0, (uint32_t)nc);
-                svfloat32_t sc =
-                    dq->scale_n ? svld1_f32(pst, dq->scale_n + n0) : svdup_n_f32(dq->scale);
-                svfloat32_t v = svmul_f32_x(
-                    p32, svuzp1_f32(svcvt_f32_s64_x(p64, lo), svcvt_f32_s64_x(p64, hi)), sc);
-                v = ep_apply_nodes_f32(p32, pst, v, dq->nodes, dq->n_nodes, 1, 0, n0, 0);
-                svst1_f32(pst, out.c + n0, v);
-            } else {
-                int64_t *rp = out.c + n0;
-                svst1_s64(svwhilelt_b64((uint64_t)0, (uint64_t)(nc < 8 ? nc : 8)), rp, lo);
-                if (nc > 8) svst1_s64(svwhilelt_b64((uint64_t)0, (uint64_t)(nc - 8)), rp + 8, hi);
-            }
-        }
-    }
-}
-
-// abc[p*32 + 4j + s] = A[0, 4p+s], zero past k.
-static void bcast_row(int16_t *abc, const int16_t *a, long lhs_cs, size_t k) {
-    size_t kp4 = (k + 3) / 4;
-    for (size_t p = 0; p < kp4; p++) {
-        int16_t g[4];
-        for (size_t s = 0; s < 4; s++) {
-            size_t d = 4 * p + s;
-            g[s] = d < k ? a[(long)d * lhs_cs] : 0;
-        }
-        uint64_t w;
-        __builtin_memcpy(&w, g, 8);
-        uint16x8_t v = vreinterpretq_u16_u64(vdupq_n_u64(w));
-        uint16x8x4_t q = {{v, v, v, v}};
-        vst1q_u16_x4((uint16_t *)(abc + p * 32), q);
-    }
-}
-
 static thread_local int16_t *g_apack = NULL;
 static thread_local size_t g_apack_cap = 0;
 static int16_t *apack_scratch(size_t bytes) {
@@ -180,21 +98,11 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
     int big = ep_flops(m, n, k) >= (1u << 21);
-    if (m == 1 && dst_cs == 1) {
-        int16_t *abc = apack_scratch(ep_cmul(per_tile, sizeof(int16_t)));
-        if (!abc) return -1;
-        bcast_row(abc, lhs, lhs_cs, k);
-        size_t G_CHUNK = 4; // tiles per chunk
-        size_t g_chunks = (n_tiles + G_CHUNK - 1) / G_CHUNK;
-        if (!big || g_chunks < 3) {
-            run_gemv(out, abc, b_pack, n, kp4, 0, n_tiles);
-            return 0;
-        }
-        dispatch_apply(g_chunks, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t ci) {
-          size_t nt0 = ci * G_CHUNK;
-          size_t nt1 = nt0 + G_CHUNK < n_tiles ? nt0 + G_CHUNK : n_tiles;
-          run_gemv(out, abc, b_pack, n, kp4, nt0, nt1);
-        });
+    if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
+        GemvRows<int16_t> rows;
+        if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch)) return -1;
+        gemv_packed_run<I16>(IntRows<I16, Out>(out, dst_rs, n), rows, m, b_pack, k, 2 * n_tiles, 8,
+                             big);
         return 0;
     }
 
@@ -337,9 +245,10 @@ int gemm_sme_i16i64_run_dequant(size_t m, size_t n, size_t k, float *dst, long d
                                 const int16_t *lhs, long lhs_cs, long lhs_rs, const int16_t *rhs,
                                 long rhs_cs, long rhs_rs, float scale, const float *scale_n,
                                 uint32_t n_nodes, const EpNode *nodes) {
-    ep_dq_f32 dq = {scale, scale_n, n_nodes, nodes};
-    return run_impl(m, n, k, DequantOut{dst, &dq}, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, rhs, rhs_cs,
-                    rhs_rs);
+    return run_dequant(
+        dst, m, n, dst_rs, dst_cs, {scale, scale_n, n_nodes, nodes}, [&](DequantOut out) {
+            return run_impl(m, n, k, out, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, rhs, rhs_cs, rhs_rs);
+        });
 }
 
 int gemm_sme_i16i64_run_packed(size_t m, size_t n, size_t k, int64_t *dst, long dst_cs, long dst_rs,
@@ -352,8 +261,10 @@ int gemm_sme_i16i64_run_packed_dequant(size_t m, size_t n, size_t k, float *dst,
                                        long dst_rs, const int16_t *lhs, long lhs_cs, long lhs_rs,
                                        const int16_t *b_pack, float scale, const float *scale_n,
                                        uint32_t n_nodes, const EpNode *nodes) {
-    ep_dq_f32 dq = {scale, scale_n, n_nodes, nodes};
-    return run_packed(m, n, k, DequantOut{dst, &dq}, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, b_pack);
+    return run_dequant(
+        dst, m, n, dst_rs, dst_cs, {scale, scale_n, n_nodes, nodes}, [&](DequantOut out) {
+            return run_packed(m, n, k, out, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, b_pack);
+        });
 }
 
 // Batched i16 GEMM: `count` independent row-major C_i(i64) = A_i @ B_i (same
@@ -370,6 +281,7 @@ int gemm_sme_i16i64_batched(size_t count, size_t m, size_t n, size_t k, int64_t 
 int gemm_sme_i16i64_batched_dequant(size_t count, size_t m, size_t n, size_t k, float *fdst,
                                     const int16_t *lhs, const int16_t *rhs, float scale,
                                     const float *scale_n, uint32_t n_nodes, const EpNode *nodes) {
-    ep_dq_f32 dq = {scale, scale_n, n_nodes, nodes};
-    return run_batched_impl(count, m, n, k, DequantOut{fdst, &dq}, lhs, rhs);
+    return run_dequant(
+        fdst, count * m, n, (long)n, 1, {scale, scale_n, n_nodes, nodes},
+        [&](DequantOut out) { return run_batched_impl(count, m, n, k, out, lhs, rhs); });
 }

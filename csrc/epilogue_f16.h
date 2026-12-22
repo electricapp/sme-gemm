@@ -4,30 +4,13 @@
 #ifndef SME_GEMM_EPILOGUE_F16_H
 #define SME_GEMM_EPILOGUE_F16_H
 
-// Rational tanh on a live f16 slice: t*(27+t^2)/(27+9t^2), clamped. This same
-// rational backs GELU, SiLU, and the bare tanh/sigmoid activations: end-to-end
-// error ~4e-2 worst-case vs libm (measured) -- masked by the envelope for
-// gelu/silu, but directly exposed for a bare .tanh()/.sigmoid() epilogue.
-// Acceptable for fused f16 inference. The input clamp keeps t^2 from
-// overflowing f16 and saturates |tanh|->1.
-
-// Exotic activations upcast to f32 and reuse the f32 transcendentals
-// forward-declared in epilogue.h.
-static inline svfloat16_t ep_tanh_f16(svbool_t p16, svfloat16_t t) __arm_streaming {
-    t = svmin_n_f16_x(p16, svmax_n_f16_x(p16, t, (ep_f16)-8.0f), (ep_f16)8.0f);
-    svfloat16_t t2 = svmul_f16_x(p16, t, t);
-    svfloat16_t num = svadd_n_f16_x(p16, t2, (ep_f16)27.0f);
-    svfloat16_t den = svadd_n_f16_x(p16, svmul_n_f16_x(p16, t2, (ep_f16)9.0f), (ep_f16)27.0f);
-    svfloat16_t th = svmul_f16_x(p16, t, svdiv_f16_x(p16, num, den));
-    return svmin_n_f16_x(p16, svmax_n_f16_x(p16, th, (ep_f16)-1.0f), (ep_f16)1.0f);
-}
-
-// The rational GELU/SiLU/TANH/SIGMOID math (the bulk of the activation menu) is
-// pulled OUT of line: it is what bloats the epilogue past the inliner, and
-// keeping it here lets the common add/mul/relu node path inline cleanly into the
-// node-major tile loops. RELU is handled at the (inlined) call site -- it is a
-// single svmax and the dominant fused activation. Per node-major tile, the act
-// dispatch is paid once per row-block, not once per row.
+// The bulk of the activation menu is pulled OUT of line: it is what bloats the
+// epilogue past the inliner, and keeping it here lets the common add/mul/relu node
+// path inline cleanly into the node-major tile loops. RELU is handled at the
+// (inlined) call site -- it is a single svmax and the dominant fused activation. Per
+// node-major tile, the act dispatch is paid once per row-block, not once per row.
+// The transcendental kinds, GELU/SiLU/tanh/sigmoid included, upcast to f32 and reuse
+// the f32 versions forward-declared in epilogue.h.
 // Apply an f32 unary activation to an f16 vector by upcasting each half to f32,
 // applying, and downcasting (svcvt). The f16 vector holds VL/16 lanes; the lo
 // half is the even-indexed (bottom) f32 lanes, the hi half the top. Correctness
@@ -43,9 +26,8 @@ static inline svfloat16_t ep_tanh_f16(svbool_t p16, svfloat16_t t) __arm_streami
         return svuzp1_f16(rlo, rhi);                                                   \
     } while (0)
 
-__attribute__((noinline)) static svfloat16_t ep_act_rational_f16(svbool_t p16, svfloat16_t x,
-                                                                 int act,
-                                                                 float alpha) __arm_streaming {
+__attribute__((noinline)) static svfloat16_t ep_act_call_f16(svbool_t p16, svfloat16_t x, int act,
+                                                             float alpha) __arm_streaming {
     // Group A exact ops, computed directly in f16 (no transcendental, no upcast).
     if (act == EP_ACT_LEAKY_RELU) {
         svfloat16_t pos = svmax_n_f16_x(p16, x, (ep_f16)0.0f);
@@ -95,12 +77,12 @@ __attribute__((noinline)) static svfloat16_t ep_act_rational_f16(svbool_t p16, s
 #undef EP_AF
     }
     if (act == EP_ACT_ELU) {
-#define EP_AF(v) ep_act_rational_f32(p32, v, EP_ACT_ELU, alpha)
+#define EP_AF(v) ep_act_call_f32(p32, v, EP_ACT_ELU, alpha)
         EP_F16_VIA_F32(EP_AF);
 #undef EP_AF
     }
     if (act == EP_ACT_SELU) {
-#define EP_AF(v) ep_act_rational_f32(p32, v, EP_ACT_SELU, alpha)
+#define EP_AF(v) ep_act_call_f32(p32, v, EP_ACT_SELU, alpha)
         EP_F16_VIA_F32(EP_AF);
 #undef EP_AF
     }
@@ -110,38 +92,19 @@ __attribute__((noinline)) static svfloat16_t ep_act_rational_f16(svbool_t p16, s
 #undef EP_AF
     }
     if (act == EP_ACT_MISH) {
-#define EP_AF(v) ep_act_rational_f32(p32, v, EP_ACT_MISH, alpha)
+#define EP_AF(v) ep_act_call_f32(p32, v, EP_ACT_MISH, alpha)
         EP_F16_VIA_F32(EP_AF);
 #undef EP_AF
     }
     if (act == EP_ACT_GELU_EXACT) {
-#define EP_AF(v) ep_act_rational_f32(p32, v, EP_ACT_GELU_EXACT, alpha)
+#define EP_AF(v) ep_act_call_f32(p32, v, EP_ACT_GELU_EXACT, alpha)
         EP_F16_VIA_F32(EP_AF);
 #undef EP_AF
     }
-    if (act == EP_ACT_GELU) {
-        // t = c0*(x + c1*x^3) = c0*x*(1 + c1*x^2)
-        svfloat16_t x2 = svmul_f16_x(p16, x, x);
-        svfloat16_t inner = svmul_f16_x(
-            p16, x, svadd_n_f16_x(p16, svmul_n_f16_x(p16, x2, (ep_f16)0.044715f), (ep_f16)1.0f));
-        svfloat16_t t = svmul_n_f16_x(p16, inner, (ep_f16)0.7978845608f);
-        svfloat16_t th = ep_tanh_f16(p16, t);
-        return svmul_n_f16_x(p16, svmul_f16_x(p16, x, svadd_n_f16_x(p16, th, (ep_f16)1.0f)),
-                             (ep_f16)0.5f);
-    }
-    if (act == EP_ACT_SILU) {
-        // silu(x) = x*sigmoid(x) = 0.5*x*(1 + tanh(x/2))
-        svfloat16_t th = ep_tanh_f16(p16, svmul_n_f16_x(p16, x, (ep_f16)0.5f));
-        return svmul_n_f16_x(p16, svmul_f16_x(p16, x, svadd_n_f16_x(p16, th, (ep_f16)1.0f)),
-                             (ep_f16)0.5f);
-    }
-    if (act == EP_ACT_TANH) {
-        return ep_tanh_f16(p16, x);
-    }
-    if (act == EP_ACT_SIGMOID) {
-        // sigmoid(x) = 0.5*(1 + tanh(x/2))
-        svfloat16_t th = ep_tanh_f16(p16, svmul_n_f16_x(p16, x, (ep_f16)0.5f));
-        return svmul_n_f16_x(p16, svadd_n_f16_x(p16, th, (ep_f16)1.0f), (ep_f16)0.5f);
+    if (act == EP_ACT_GELU || act == EP_ACT_SILU || act == EP_ACT_TANH || act == EP_ACT_SIGMOID) {
+#define EP_AF(v) ep_act_call_f32(p32, v, act, alpha)
+        EP_F16_VIA_F32(EP_AF);
+#undef EP_AF
     }
     return x; // EP_ACT_NONE
 }

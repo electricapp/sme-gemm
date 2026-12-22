@@ -39,7 +39,7 @@ fn opgraph_f32_mulcol_addcol_gelu() {
             }
         }
         assert!(
-            mr < 5e-2,
+            mr < 1e-5,
             "opgraph f32 mulcol+addcol+gelu {m}x{n}x{k}: {mr}"
         );
     }
@@ -149,7 +149,7 @@ fn opgraph_f32_multensor_addscalar_tanh() {
                 }
             }
             assert!(
-                mr < 5e-2,
+                mr < 1e-5,
                 "opgraph f32 multensor+addscalar+tanh {m}x{n}x{k} cmaj={cmaj}: {mr}"
             );
         }
@@ -191,9 +191,8 @@ fn opgraph_f64_mulcol_addcol_clamp() {
     }
 }
 
-// f64 op-graph: add_col(bias) -> tanh(). tanh is an in-register rational
-// approximation, so a looser tol applies. Exercised for BOTH row- and
-// column-major output (both store paths).
+// f64 op-graph: add_col(bias) -> tanh(), for BOTH row- and column-major output
+// (both store paths).
 #[test]
 fn opgraph_f64_addcol_tanh() {
     use sme_gemm::{Gemm, prepack_f64};
@@ -223,7 +222,7 @@ fn opgraph_f64_addcol_tanh() {
                 }
             }
             assert!(
-                mr < 5e-2,
+                mr < 1e-12,
                 "opgraph f64 addcol+tanh {m}x{n}x{k} cmaj={cmaj}: {mr}"
             );
         }

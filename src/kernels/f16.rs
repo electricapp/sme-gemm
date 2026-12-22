@@ -151,6 +151,12 @@ pub fn gemm_f16(
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if sme_worth_it(m, n, k) {
         let f16f16 = accum.is_f16() && caps().sme_f16f16;
+        let name = if f16f16 {
+            "gemm_sme_f16f16_run"
+        } else {
+            "gemm_sme_f16f32_run"
+        };
+        let _busy = crate::warm::busy(name, m, n, k);
         // SAFETY: strides/lengths describe in-bounds m x k / k x n / m x n
         // regions; the kernels read/write only within them. f16 is a
         // transparent u16; scalars cross as bit patterns.
@@ -261,7 +267,7 @@ pub fn matmul_f16_packed(a: &[f16], packed: &Packed<f16>, c: &mut [f16], m: usiz
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if packed.sme {
-        let _busy = crate::warm::busy("gemm_sme_f16f16_packb", 0, n, k);
+        let _busy = crate::warm::busy("gemm_sme_f16f16_run_packed", m, n, k);
         // SAFETY: `packed.data` was produced by `gemm_sme_f16f16_packb` for
         // these (n, k); a / c are row-major m*k / m*n.
         let rc = unsafe {

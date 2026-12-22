@@ -157,12 +157,7 @@ fn f32_unary_ops() {
     run!("elu", g, g.elu(0.5), false, 1e-6);
     run!("selu", g, g.selu(), false, 1e-6);
     run!("softplus", g, g.softplus(), false, 1e-6);
-    // mish = x*tanh(softplus(x)), so it inherits the rational tanh's ~4e-2 abs
-    // envelope (csrc/epilogue.h) -- unlike the rest of Group B, which is pure
-    // exp/log/erf. Measured 1.3e-2 here. A 1e-6 bound would only hold if these
-    // shapes fell below the floor and ran the exact SCALAR evaluator instead of
-    // the kernel.
-    run!("mish", g, g.mish(), false, 5e-2);
+    run!("mish", g, g.mish(), false, 1e-6);
     run!("gelu_exact", g, g.gelu_exact(), false, 1e-6);
 }
 
@@ -338,14 +333,14 @@ fn f16_transcendental_ops() {
     // The f32 polynomials are near machine precision, so f16 error is dominated
     // by f16 STORAGE rounding (~1e-3), not the approximation. Tolerances are set
     // to that storage-bound floor (just above the measured worst case): the
-    // smooth ops sit at ~1e-3; sqrt/mish reach ~1.5e-2 at their knees; log of
+    // smooth ops sit at ~1e-3; sqrt reaches ~1.5e-2 at its knee; log of
     // near-zero accumulators is conditioning-limited (~0.11), not polynomial.
     run16!("exp", g, g.exp(), false, 2e-3);
     run16!("log", g, g.log(), true, 1.5e-1);
     run16!("elu", g, g.elu(0.5), false, 2e-3);
     run16!("selu", g, g.selu(), false, 2e-3);
     run16!("softplus", g, g.softplus(), false, 2e-3);
-    run16!("mish", g, g.mish(), false, 2e-2);
+    run16!("mish", g, g.mish(), false, 2e-3);
     run16!("gelu_exact", g, g.gelu_exact(), false, 2e-3);
     run16!("leaky", g, g.leaky_relu(0.1), false, 2e-3);
     run16!("relu6", g, g.relu6(), false, 2e-3);
@@ -420,7 +415,7 @@ fn composed_graphs() {
                 mr = mr.max((f64::from(c[i * n + j]) - v).abs() / (1.0 + v.abs()));
             }
         }
-        assert!(mr < 5e-2, "composed mul_col->elu->clamp {m}x{n}x{k}: {mr}");
+        assert!(mr < 1e-5, "composed mul_col->elu->clamp {m}x{n}x{k}: {mr}");
 
         // add_col -> mish
         let mut c2 = vec![0.0f32; m * n];
@@ -433,7 +428,7 @@ fn composed_graphs() {
                 mr2 = mr2.max((f64::from(c2[i * n + j]) - v).abs() / (1.0 + v.abs()));
             }
         }
-        assert!(mr2 < 5e-2, "composed add_col->mish {m}x{n}x{k}: {mr2}");
+        assert!(mr2 < 1e-5, "composed add_col->mish {m}x{n}x{k}: {mr2}");
     }
 }
 
@@ -576,7 +571,7 @@ fn bf16_nodivide_ops() {
 
 // bf16 full op-graph parity: div / sqrt / recip / rsqrt / softsign / sign and
 // the Group-B transcendentals (exp/log/elu/selu/softplus/mish/gelu_exact) plus
-// the rational tanh-family (gelu/silu/tanh/sigmoid) now run via the f32-
+// the tanh family (gelu/silu/tanh/sigmoid) now run via the f32-
 // computed bf16 epilogue (formerly the `should_panic` cases). Validated vs the
 // f64 oracle. The bf16 epilogue rounds to bf16 (~3-digit mantissa) after the
 // f32 transcendental, so the tol is bf16-storage dominated, scaled by sqrt(k).
@@ -640,7 +635,7 @@ fn bf16_fullop_parity() {
         chk!("softplus", 0.0, g, g.softplus());
         chk!("mish", 0.0, g, g.mish());
         chk!("gelu_exact", 0.0, g, g.gelu_exact());
-        // Rational tanh-family.
+        // The tanh family.
         chk!("gelu", 0.0, g, g.gelu());
         chk!("silu", 0.0, g, g.silu());
         chk!("tanh", 0.0, g, g.tanh());
@@ -700,5 +695,5 @@ fn dequant_new_ops() {
             mr = mr.max((f64::from(c[i * n + j]) - v).abs() / (1.0 + v.abs()));
         }
     }
-    assert!(mr < 5e-2, "dequant elu->clamp: {mr}");
+    assert!(mr < 1e-5, "dequant elu->clamp: {mr}");
 }

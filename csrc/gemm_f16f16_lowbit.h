@@ -173,12 +173,9 @@ static int lowbit_panels(size_t m, size_t n, size_t k, uint16_t *dst, const uint
 static int lowbit_entry(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *lhs,
                         const uint8_t *codes, const uint16_t *scales, unsigned bits,
                         const int8_t *codebook, size_t block, const ep_desc16 *ep) {
-    ep_desc16 rest;
-    uint32_t act = na_split(ep, &rest);
-    const ep_desc16 *kep = na_kernel_ep(ep, act, &rest);
-    int rc = lowbit_panels(m, n, k, dst, lhs, codes, scales, bits, codebook, block, kep);
-    if (rc == 0 && act) na_post_f16(dst, m, n, (long)n, 1, act);
-    return rc;
+    return na_run((__fp16 *)dst, m, n, (long)n, 1, ep, [&](const ep_desc16 *kep) {
+        return lowbit_panels(m, n, k, dst, lhs, codes, scales, bits, codebook, block, kep);
+    });
 }
 
 int gemm_sme_f16f16_q1(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *lhs,

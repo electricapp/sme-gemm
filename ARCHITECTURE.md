@@ -145,15 +145,19 @@ rate, so an `__arm_streaming` or `__arm_locally_streaming` function contains
 MOPAs, ZA reads and writes, and the vectorized store epilogue. Elementwise work
 that does not map onto ZA runs outside the region: the attention softmax is
 parallel NEON in `csrc/attention.cc`. Elementwise work that does map onto ZA
-stays in: the Q4 unpack is LUTI4, an FMLA into ZA and a MOVA out (§2.9). The
-same holds for a trailing gelu, silu, sigmoid or tanh on the 16-bit paths: in a
-streaming epilogue they cost ~2.5 ns an output, so the entry points split them
-off the op-graph and run them as a NEON pass over C after the kernel
-(`csrc/neon_act.h`, row chunks across cores when C is large), computing in f32
-on the stored value. Cheap nodes (bias, scale, clamp, relu) stay fused. Per-cell
-scalar loops (`ep_dequant_cell*`) survive only for a strided `dst`, since
-streaming mode has no scatter store, and even there the dequant and op-graph run
-vectorized into a contiguous row first.
+stays in: the Q4 unpack is LUTI4, an FMLA into ZA and a MOVA out (§2.9).
+
+The first rule also covers a trailing gelu, silu, sigmoid or tanh, which costs
+~2.5 ns an output in a streaming epilogue. Every entry point reaches its kernel
+through `na_run` (`csrc/neon_act.h`), which hands the kernel the op-graph
+without that last node and then runs the node as a NEON pass over C, in row
+chunks across cores when C is large. The two halves are one call, so no driver
+can drop the activation or apply it twice. The pass computes in f32 for the
+16-bit types and in the output's own precision for f32 and f64. An activation
+stays in the kernel where something reads its result there: a later node, or a
+row reduction. Cheap nodes (bias, scale, clamp, relu) stay fused. Streaming mode
+has no scatter store, so a dequant into a strided `dst` stores its tile densely
+and copies the cells out.
 
 Vectorizing such a loop with SVE in place is not an option: with ZA live across
 the call, Apple clang 21 aborts with
@@ -244,30 +248,43 @@ bit for bit.
 ### 2.8 Small m: ZA-vector GEMV
 
 With one live row a MOPA spends 1/32 of its work (1/16 for the 16×16 tiles), so
-for m ≤ 4 (m ≤ 2 for f32, m = 1 for f64 and i16, whose MOPA issues twice as
-fast) the drivers use SME2 multi-vector ops into ZA vector groups instead, with
-A broadcast once per call. The B layout picks the form:
+for m ≤ 4 every kernel but the widening 16-bit ones uses SME2 multi-vector ops into
+ZA vector groups instead. One template over the MOPA atom (`csrc/gemv.h`) serves
+f16, bf16, f32, f64, i8 and i16. Its op is the lane-indexed FMLA (SDOT for the
+ints): four bands of B at one depth times one value of A, picked by lane from a
+16-byte replicating load. It issues at least twice as often as the tuple-by-tuple
+form, and A is never broadcast in memory.
+Four rows is also what ZA holds: 16 vector groups, four per row, one per depth
+phase, so an FMLA never waits on the last one into its group.
 
-- **Packed B.** One x4 load is four consecutive depths of a band, taken by a
-  tuple-by-tuple FMLA (SDOT for the ints) against four broadcast depths of A.
-  Group `4r+t` holds row r, band t, one vector per depth phase; the store sums
-  the four. When A's rows are contiguous, f16 builds that tuple in registers —
-  one 16-byte replicating load, four lane duplicates — instead of
-  reading a broadcast copy of A from memory; the values, and so the bits, are
-  the same.
-- **Row-major B, not pre-packed** (`run_gemv_rm`). B is read in place: one x4
-  load is four adjacent bands at one depth, which takes the tuple-by-vector
-  FMLA, ~25% faster to issue. Group `(r, g, p)` holds band group g's depth phase
-  p, so each band sums the same phases in the same order and the two forms agree
-  bit for bit. Loads go depth-major across up to four column groups, because
-  walking one group down a power-of-two row stride puts every load in the same
-  L2 bank. The row count is a constant in each inlined copy of the loop; a
-  runtime count spills.
+The form needs one depth of four bands in four consecutive registers, and the B
+layout decides how they get there:
 
-Packed B runs at the DRAM roof once B is DRAM-sized. Where B is cache-resident
-it is bound by the tuple-by-tuple FMLA rate of the P-cluster's one SME unit,
-which more threads do not raise, so the in-place form is the faster of the two
-there.
+- **Packed B** (`gemv_packed`). A band's x4 load is four depths of one band, the
+  wrong way round. The strided form of the load spreads them four registers
+  apart, so four loads, one per band, leave each depth's four bands side by side.
+  That K-loop is inline assembly: clang allocates the four tuples apart from the
+  loads and copies all sixteen registers every step, which costs more than the
+  FMLAs.
+- **Row-major B, not pre-packed** (`gemv_rowb`; f16, bf16, f32). B is read in
+  place, and one x4 load is already four adjacent bands at one depth. Loads go
+  across up to four column groups before down the rows, because walking one group
+  down a power-of-two row stride puts every load in the same L2 bank.
+
+Both sum each band's four depth phases in the same order, so they agree bit for
+bit. The kernels take A as `GemvRows`, which only `gemv_rows` can build from a
+strided A (by gathering it), so a depth stride cannot reach a kernel that would
+ignore it. The row count is a template argument; a runtime count spills.
+
+Small calls are ruled by what crosses between the core and the unit rather than
+by the K-loop. Whether a store is plain, scaled or runs an op-graph is settled on
+the core when the output is described, since comparing beta in streaming code
+waits for the flags to come back, and a plain store never loads alpha and beta,
+which the core has only just written.
+
+Packed B runs at the DRAM roof once B is DRAM-sized. Where B is cache-resident one
+row is bound by the rate the P-cluster's one SME unit loads B, which more threads
+do not raise, and further rows share each load.
 
 The Q4 GEMV reads B band-major: a band is 128 columns, and for each depth it
 holds 64 bytes of nibbles, column c at nibble c. One LUTI4 (from a ZT0 table)
@@ -358,7 +375,7 @@ f16, bf16, widening and f32 drivers pick one of three schedules:
 - **Panel ring** (the rest): §2.9's schedule with a plain copy in place of the
   unpack. f32 ring blocks are 4 MB rather than `run_packed`'s 12 MB, so three
   slots fit L2.
-- **In-place GEMV** (m ≤ 4, f32 m ≤ 2, row-major B; §2.8). Other B layouts pack
+- **In-place GEMV** (m ≤ 4, row-major B; §2.8). Other B layouts pack
   per worker and run the packed GEMV.
 
 Every route keeps each output's K-order identical to the pre-packed entry, and
@@ -450,10 +467,10 @@ over a 384-wide activation vector and 0.4 µs over 1536. Cleaning the line out
 (`DC CVAC`/`CIVAC`) or a prefetch hint does not help. A store that bypasses the
 core's cache does: everything the library writes for an SME kernel to read next
 — the f32→f16 conversion at a `Linear`'s input, the norms' f16 output, the
-activation and GLU passes, the GEMV's broadcast A — is stored with `STNP`
-(`na_stnp16` in `csrc/neon_act.h`). That works only for lines the writing core
-has not just read, so those passes write out of place. Kernels whose input may
-come from user code touch it up front (§2.8).
+activation and GLU passes — is stored with `STNP` (`na_stnp16` in
+`csrc/neon_act.h`). That works only for lines the writing core has not just read,
+so those passes write out of place. Kernels whose input may come from user code
+load all of it up front (`sme_touch` in `csrc/sme_tile.h`), so the waits overlap.
 
 ### 2.15 2-bit and 1-bit weights: LUTI into SDOT
 
@@ -598,14 +615,16 @@ The split is for navigability, not compilation. Each fragment closes over its
 parent's `static` kernels and typedefs, so it cannot be its own TU without
 exporting all of that, and each is included at exactly the point its code would
 otherwise occupy, leaving the preprocessed TU and the generated code unchanged.
-`csrc/pack.h`, `csrc/panel_ring.h`, `csrc/sme_tile.h`, `csrc/gemm_half.h`,
-`csrc/gemm_float.h` and `csrc/gemm_int.h` are the exceptions: genuinely shared
-headers, the first (the §2.6 packer) included by every MOPA driver, the second
-(the §2.9/§2.10 scheduler) by the f16, bf16, widening and f32 drivers, the third
-(§3) by the kernels built from it. The last three are kernel templates over the
+`csrc/pack.h`, `csrc/panel_ring.h`, `csrc/sme_tile.h`, `csrc/gemv.h`,
+`csrc/neon_act.h`, `csrc/gemm_half.h`, `csrc/gemm_float.h` and `csrc/gemm_int.h`
+are the exceptions: genuinely shared headers, the first (the §2.6 packer) included
+by every MOPA driver, the second (the §2.9/§2.10 scheduler) by the f16, bf16,
+widening and f32 drivers, the third (§3) by the kernels built from it, the next two
+(the §2.8 GEMV, the §2.5 activation pass) by every driver that takes an epilogue or
+an integer output. The last three are kernel templates over the
 element type, instantiated by each TU under its own target
-features: `gemm_half.h` holds the whole native 16-bit GEMM -- packing, GEMV,
-MOPA and batched kernels and their drivers -- for f16 and bf16
+features: `gemm_half.h` holds the whole native 16-bit GEMM -- packing, MOPA and
+batched kernels and their drivers -- for f16 and bf16
 (`gemm_f16f16.cc`, `gemm_b16b16.cc`, whose 4-bit fragments build on it),
 `gemm_float.h` the f32/f64 packed, small, batched and row-reduction kernels
 (`gemm_f32.cc`, `gemm_f64.cc`), `gemm_int.h` the i8/i16 packed and batched
@@ -759,9 +778,9 @@ vector that runs along the slices, scalars, activation constants) out of the
 per-slice loop with no memory bounce. Interpreting the graph per output slice
 instead — an out-of-line node loop with jump-table dispatch and operands
 reloaded each slice — would cost ~500K dispatches for a 4096² output, and each
-of those calls, made with ZA live, sets up a lazy save. The gelu/silu/tanh
-rational approximation sits in a `noinline` helper; relu, the bf16 widen and
-round, and every other common node stay inline. A fused epilogue costs a few
+of those calls, made with ZA live, sets up a lazy save. The transcendental
+activations sit in a `noinline` helper per dtype; relu, the bf16 widen and round,
+and every other common node stay inline. A fused epilogue costs a few
 percent over the bare GEMM when compute-bound and up to about a third at the
 shallowest store-bound K, in either output layout.
 
@@ -769,7 +788,9 @@ The store is one template over the stored element type and the slice
 orientation (`csrc/epilogue_tile.h`); `EpRow<E>` says how a slice computes. f16
 holds a slice as one vector, f32 and f64 as the lo/hi halves that come from two
 ZA tiles, and bf16 widens its 32 lanes into two f32 halves, runs the graph in
-f32 and rounds once at the store. A row has the COL operand as its vector and
+f32 and rounds once at the store. The integer kernels' dequant store is the same
+one: its slice reader converts and scales, and 16 columns are one vector
+(`EpRowF32One`). A row has the COL operand as its vector and
 ROW as a per-slice scalar; a column swaps them. Each kernel hands the store a
 slice reader: a ZA row or column, with the tile numbers as template arguments,
 or a GEMV row already in registers.
@@ -826,11 +847,11 @@ regresses the relu store, so bias+activation keeps the in-store add.
   on both sides.
 - **SIMD vs scalar divergence**, all bounded and within the √K tolerance. `log`
   and `exp` are specified at the boundaries (`log(0) = -inf`, `log(x<0) = NaN`,
-  `exp` overflow `= +inf`) and both paths honor them. Three deliberate tradeoffs
-  differ: the five named activations relu/gelu/silu/tanh/ sigmoid share one
-  in-register rational tanh, whose ~4e-2 error is masked by the envelope for
-  gelu and silu but exposed by a bare `.tanh()` or `.sigmoid()` (the scalar
-  fallback is exact libm); splat-DIV (scalar, ROW-splat or COL-splat divisor) is
+  `exp` overflow `= +inf`) and both paths honor them. Two deliberate tradeoffs
+  differ: the transcendental activations are vector polynomials against the
+  scalar path's libm, equal to a few ULP of the type they compute in (gelu and silu
+  lose more in their vanishing negative tails, in proportion to the exponent; the
+  16-bit passes stop at ~1e-4 relative, below what those types hold); splat-DIV (scalar, ROW-splat or COL-splat divisor) is
   a multiply-by-reciprocal in SIMD, ~1 ULP off true division even on finite
   normals, while vector-operand DIV uses `svdiv` and matches exactly, with the
   reciprocal guarded so a divisor too small to invert falls back to a real
@@ -847,15 +868,15 @@ regresses the relu store, so bias+activation keeps the in-store add.
 
 | suite                  | count | covers                                                        |
 | ---------------------- | ----- | ------------------------------------------------------------- |
-| `tests/correctness/`   | 139   | dtypes, shapes, layouts, packed/batched, epilogue graphs      |
-| doctests               | 21    | the documented API examples                                   |
+| `tests/correctness/`   | 147   | dtypes, shapes, layouts, packed/batched, epilogue graphs      |
+| doctests               | 22    | the documented API examples                                   |
 | `tests/validation.rs`  | 19    | pre-FFI footprint asserts and panic contracts                 |
 | `tests/proptest.rs`    | 17    | randomized shapes/strides/operands against the oracle         |
-| unit tests             | 17    | in-module invariants; the 2-bit kernel against its reference |
-| `tests/guard_page.rs`  | 13    | reads past the declared footprint fault on a `PROT_NONE` page |
+| unit tests             | 18    | in-module invariants; the 2-bit kernel against its reference |
+| `tests/guard_page.rs`  | 14    | reads past the declared footprint fault on a `PROT_NONE` page |
 | `tests/concurrency.rs` | 4     | one GEMM from many threads, bit-identical, across branches    |
 
-230 total. `tests/correctness/main.rs` holds the shared oracles and shape
+241 total. `tests/correctness/main.rs` holds the shared oracles and shape
 tables: `SIZES`, and `TAIL_SIZES` for shapes that clear the flop floor and have
 ragged M/N/K tails, where tail-predicate handling is exercised.
 `PROPTEST_CASES=N` widens the random sweep for a soak run.
@@ -910,14 +931,13 @@ their feature flags.
   `src/kernels/` module re-exported from `src/lib.rs`.
 - **Add an epilogue op:** the opcode in `enum ep_op` (`csrc/epilogue.h`) and the
   mirrored `EpOp` (`src/epilogue/mod.rs`) at the same numeric value; the
-  implementation in `ep_apply_nodes_f32` (`csrc/epilogue_f32.h`, the integer
-  dequant stores) and the one `ep_block` switch in `csrc/epilogue_tile.h`; a
+  implementation in the one `ep_block` switch in `csrc/epilogue_tile.h`; a
   builder method on `Epilogue`/`Dequant` and the forwarding method on `Gemm`
   (`src/exec/builder.rs`); and the scalar evaluators (`ep_apply_cell`,
   `ep_apply_cell_f64`, `dq_apply_cell` in `src/exec/scalar.rs`, and
   `ep_apply_nodes_scalar_*` in `csrc/epilogue.h`) so the fallback matches. For
   an activation, extend `enum ep_act`, the `EP_ACT_*` constants, the vector
-  `ep_act_rational_{f16,f32,f64}` and the scalar `ep_act_scalar*`.
+  `ep_act_call_{f16,f32,f64}` and the scalar `ep_act_scalar*`.
 - **A perf change:** the hot loop is the streaming body each kernel's
   `run_streaming` dispatches to (`streaming_tiles` in `csrc/gemm_half.h`,
   `gemm_float.h` and `gemm_widen.cc`; `run_streaming` itself in `gemm_int.h`) —

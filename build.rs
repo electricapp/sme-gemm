@@ -46,6 +46,7 @@ const CSRC: &[&str] = &[
     "gemm_int.h",
     "gemm_f16f16.cc",
     "gemm_half.h",
+    "gemv.h",
     "gemm_f16f16_q4.h",
     "gemm_f16f16_lowbit.h",
     "gemm_b16b16.cc",

@@ -17,8 +17,10 @@
 
 use half::{bf16, f16};
 use sme_gemm::{
-    Accum, Dequant, caps, gemm_f32, matmul_bf16, matmul_f16, matmul_f32, matmul_f64, matmul_i8,
-    matmul_i8_packed, matmul_i8_packed_dequant, matmul_i16, prepack_i8,
+    Accum, Dequant, Gemm, caps, gemm_f32, matmul_bf16, matmul_bf16_packed, matmul_f16,
+    matmul_f16_packed, matmul_f32, matmul_f64, matmul_i8, matmul_i8_packed,
+    matmul_i8_packed_dequant, matmul_i16, matmul_i16_packed, prepack_bf16, prepack_f16,
+    prepack_f32, prepack_f64, prepack_i8, prepack_i16,
 };
 
 /// Where the inaccessible page sits relative to the data.
@@ -303,6 +305,56 @@ fn i8_packed_and_dequant_guarded() {
             let dq = Dequant::new(0.001).add_col(bias.as_slice()).relu();
             let mut cd = GuardedBuf::new(m * n, 0.0f32, guard);
             matmul_i8_packed_dequant(a.as_slice(), &packed, cd.as_mut_slice(), m, &dq);
+        }
+    }
+}
+
+/// The GEMV kernels (m <= 4): their K-loop is assembly, which reads A sixteen bytes and
+/// B 256 at a time, so every row count meets every way N and K can end inside a step.
+/// A and C guarded, and B too where it is read in place.
+#[test]
+fn gemv_rows_guarded() {
+    const NS: [usize; 9] = [1, 8, 9, 16, 17, 33, 70, 129, 200];
+    const KS: [usize; 14] = [2, 3, 4, 5, 7, 8, 9, 13, 15, 16, 17, 31, 66, 1027];
+    macro_rules! packed {
+        ($m:expr, $n:expr, $k:expr, $g:expr, $one:expr, $prepack:path, $out:expr, $run:expr) => {{
+            let w = $prepack(&vec![$one; $k * $n], $n, $k);
+            let a = GuardedBuf::new($m * $k, $one, $g);
+            let mut c = GuardedBuf::new($m * $n, $out, $g);
+            $run(a.as_slice(), &w, c.as_mut_slice(), $m);
+        }};
+    }
+    for m in 1..=4 {
+        for n in NS {
+            for k in KS {
+                for g in [Guard::End, Guard::Start] {
+                    let (h, bh) = (f16::ONE, bf16::ONE);
+                    packed!(m, n, k, g, h, prepack_f16, h, matmul_f16_packed);
+                    packed!(m, n, k, g, bh, prepack_bf16, bh, matmul_bf16_packed);
+                    packed!(m, n, k, g, 1.0f32, prepack_f32, 0.0f32, |a, w, c, m| {
+                        Gemm::new(a, w, m).run(c);
+                    });
+                    packed!(m, n, k, g, 1.0f64, prepack_f64, 0.0f64, |a, w, c, m| {
+                        Gemm::new(a, w, m).run(c);
+                    });
+                    packed!(m, n, k, g, 1i8, prepack_i8, 0i32, matmul_i8_packed);
+                    packed!(m, n, k, g, 1i16, prepack_i16, 0i64, matmul_i16_packed);
+
+                    let (a, b) = (GuardedBuf::new(m * k, h, g), GuardedBuf::new(k * n, h, g));
+                    let mut c = GuardedBuf::new(m * n, h, g);
+                    let acc = Accum::F16;
+                    matmul_f16(a.as_slice(), b.as_slice(), c.as_mut_slice(), m, n, k, acc);
+                    let a = GuardedBuf::new(m * k, 1.0f32, g);
+                    let b = GuardedBuf::new(k * n, 1.0f32, g);
+                    let mut c = GuardedBuf::new(m * n, 0.0f32, g);
+                    matmul_f32(a.as_slice(), b.as_slice(), c.as_mut_slice(), m, n, k);
+                    let want = k as f32;
+                    assert!(
+                        c.as_slice().iter().all(|v| v.to_bits() == want.to_bits()),
+                        "f32 {m}x{n}x{k}: a sum of {k} ones"
+                    );
+                }
+            }
         }
     }
 }

@@ -15,6 +15,8 @@
 #include <type_traits>
 
 #include "epilogue.h"
+#include "gemv.h"
+#include "neon_act.h"
 #include "sme_tile.h"
 
 // Resident-bytes budget (A-block plus B-block) for run_streaming's cache
@@ -341,6 +343,50 @@ SME_INLINE void pair_tiles(T *dst, long dst_cs, long dst_rs, size_t m, size_t n,
     }
 }
 
+// The GEMV kernels' (gemv.h) f32/f64 output: row-major C = nodes(alpha*C +
+// beta*acc), a super-tile's two bands at a time.
+template <class T, class Ep> struct FloatRows {
+    using S = T;
+    static constexpr size_t kVecs = 2;
+    T *dst;
+    long rs;
+    size_t n;
+    T alpha, beta;
+    int read_dst;
+    const Ep *ep;
+    GemvStore how;
+
+    FloatRows(T *dst_, long rs_, size_t n_, T alpha_, T beta_, int read_dst_, const Ep *ep_)
+        : dst(dst_), rs(rs_), n(n_), alpha(alpha_), beta(beta_), read_dst(read_dst_), ep(ep_),
+          how(gemv_store(beta_, read_dst_, ep_)) {}
+
+    SME_INLINE bool scales() const __arm_streaming { return how != GemvStore::Plain; }
+
+    SME_INLINE void store(size_t r, size_t n0, Vec<T> va, Vec<T> vb, Vec<T> lo, Vec<T> hi) const
+        __arm_streaming {
+        constexpr size_t W = 64 / sizeof(T);
+        svbool_t p = ptrue<sizeof(T)>();
+        size_t nc = n - n0;
+        svbool_t plo = whilelt<sizeof(T)>(0, nc), phi = whilelt<sizeof(T)>(W, nc);
+        T *rp = dst + (long)r * rs + n0, *rph = nc > W ? rp + W : rp;
+        if (how == GemvStore::Graph) {
+            ep_store_row(p, plo, phi, rp, svcreate2(lo, hi), vb, va, read_dst, ep->nodes,
+                         ep->n_nodes, r, n0);
+            return;
+        }
+        if (how == GemvStore::Scaled) {
+            lo = svmul_x(p, lo, vb);
+            hi = svmul_x(p, hi, vb);
+            if (read_dst) {
+                lo = svmla_x(p, lo, svld1(plo, rp), va);
+                hi = svmla_x(p, hi, svld1(phi, rph), va);
+            }
+        }
+        svst1(plo, rp, lo);
+        svst1(phi, rph, hi);
+    }
+};
+
 // The packed loop nest behind run_streaming and run_rows. With RowStats, C is
 // row-major by construction: the store never reads dst_cs, and all of N is one
 // block so each M-tile's rows are finished before they are reduced. A Pair
@@ -575,14 +621,16 @@ static int run_batched_ep(size_t count, size_t m, size_t n, size_t k, T *dst, co
                           const T *rhs, const Ep *ep) {
     constexpr size_t W = 64 / sizeof(T);
     if (count == 0 || m == 0 || n == 0) return 0;
-    uint32_t n_nodes = ep ? ep->n_nodes : 0;
     size_t m_tiles = (m + 2 * W - 1) / (2 * W), n_tiles = (n + 2 * W - 1) / (2 * W);
     // Two A bands for one M-tile, rounded up to whole transpose blocks.
     T *a_scr = apack_scratch<T>(ep_cmul(ep_cmul((k + W - 1) & ~(W - 1), 2 * W), sizeof(T)));
     if (!a_scr) return -1;
-    run_batched(count, dst, lhs, rhs, a_scr, m, n, k, m_tiles, n_tiles, n_nodes ? ep->nodes : NULL,
-                n_nodes);
-    return 0;
+    return na_run(dst, count * m, n, (long)n, 1, ep, [&](const Ep *kep) {
+        uint32_t n_nodes = kep ? kep->n_nodes : 0;
+        run_batched(count, dst, lhs, rhs, a_scr, m, n, k, m_tiles, n_tiles,
+                    n_nodes ? kep->nodes : NULL, n_nodes);
+        return 0;
+    });
 }
 
 #endif // SME_GEMM_FLOAT_H

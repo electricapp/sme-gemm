@@ -40,7 +40,8 @@ impl Activation {
 pub(crate) fn act_apply_f64_a(kind: u32, x: f64, alpha: f64) -> f64 {
     match kind {
         1 => x.max(0.0),
-        2 => 0.5 * x * (1.0 + (0.797_884_560_802_865_4 * (x + 0.044_715 * x * x * x)).tanh()),
+        // 0.5*x*(1 + tanh(t)) as x*sigmoid(2t): 1 + tanh cancels in the negative tail.
+        2 => x / (1.0 + (-1.595_769_121_605_730_8 * (x + 0.044_715 * x * x * x)).exp()),
         3 => x / (1.0 + (-x).exp()),
         4 => x.tanh(),
         5 => 1.0 / (1.0 + (-x).exp()),

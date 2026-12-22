@@ -127,18 +127,6 @@ static int run_q4_panels(f16 *dst, const f16 *a, const uint8_t *nibbles, const f
 // Up to here the GEMV beats the MOPA path, whose panel unpack costs as much SME
 // time as a 32-row M-tile (measured 1.45x at m=5, 1.06x at 7, 0.96x at 8).
 #define Q4_GEMV_MAXR 7
-// A's lines are usually fresh from the caller's core, and the unit's first read
-// of each waits on that core (~0.15 us over k=384, ~0.37 us over k=1536 when
-// met one by one inside the loop). Loading it all up front, four vectors at a
-// time with no result used, overlaps those waits; the last load is predicated
-// to the end of A. The library's own producers store with STNP (neon_act.h),
-// which leaves nothing to wait on.
-#define Q4_TOUCH(p, bytes)                                                                         \
-    for (uint64_t o_ = 0; o_ < (uint64_t)(bytes); o_ += 4 * svcntb())                              \
-    __asm__ volatile("whilelt pn8.b, %0, %1, vlx4\n\tld1b {z0.b-z3.b}, pn8/z, [%2, %0]" ::"r"(o_), \
-                     "r"((uint64_t)(bytes)), "r"(p)                                                \
-                     : "z0", "z1", "z2", "z3", "p8", "memory")
-
 // Stores band j's totals (tuple q) for row r: four 32-column tiles, each
 // through the epilogue when there is one.
 #define Q4_ST(v)                                                                                   \
@@ -247,7 +235,7 @@ __arm_locally_streaming __arm_new("za", "zt0") static void run_q4_gemv1(
     svldr_zt(0, lut);
     std::atomic<size_t> *done = chain ? chain->done : NULL;
     const std::atomic<size_t> *ready = chain ? chain->ready : NULL;
-    if (!ready) Q4_TOUCH(a, k * sizeof(f16)); // gated A is not written yet
+    if (!ready) sme_touch(a, k * sizeof(f16)); // gated A is not written yet
     size_t block = (size_t)1 << bshift, nbk = (k + block - 1) >> bshift;
     size_t per = q4_gemv1_per(b_hi - b_lo);
     // Core-side atomics stall streaming code (on M5 a load ~20 ns, a release
@@ -372,7 +360,7 @@ __arm_locally_streaming __arm_new("za", "zt0") static void run_q4_gemv(
     svldr_zt(0, lut);
     std::atomic<size_t> *done = chain ? chain->done : NULL;
     const std::atomic<size_t> *ready = chain ? chain->ready : NULL;
-    if (!ready) Q4_TOUCH(a, rows * k * sizeof(f16)); // gated A is not written yet
+    if (!ready) sme_touch(a, rows * k * sizeof(f16)); // gated A is not written yet
     size_t block = (size_t)1 << bshift;
     size_t nbk = (k + block - 1) >> bshift;
     // Rows x bands <= 8 block-sum groups; spread the bands evenly over passes.
@@ -527,12 +515,9 @@ static int q4_core(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *
 int gemm_sme_f16f16_q4(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *lhs,
                        const uint8_t *nibbles, const uint16_t *scales, const uint16_t *mins,
                        size_t block, const ep_desc16 *ep) {
-    ep_desc16 rest;
-    uint32_t act = na_split(ep, &rest);
-    const ep_desc16 *kep = na_kernel_ep(ep, act, &rest);
-    int rc = q4_core(m, n, k, dst, lhs, nibbles, scales, mins, block, kep, NULL);
-    if (rc == 0 && act) na_post_f16(dst, m, n, (long)n, 1, act);
-    return rc;
+    return na_run((__fp16 *)dst, m, n, (long)n, 1, ep, [&](const ep_desc16 *kep) {
+        return q4_core(m, n, k, dst, lhs, nibbles, scales, mins, block, kep, NULL);
+    });
 }
 
 // gemm_sme_f16f16_q4 as one link of a chain (src/mlp.rs): raises *done as
