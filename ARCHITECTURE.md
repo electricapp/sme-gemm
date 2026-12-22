@@ -276,6 +276,11 @@ bit. The kernels take A as `GemvRows`, which only `gemv_rows` can build from a
 strided A (by gathering it), so a depth stride cannot reach a kernel that would
 ignore it. The row count is a template argument; a runtime count spills.
 
+Storing a pass reads its ZA groups, which waits for every FMLA still in flight into
+them, and at small K that drain is as long as the K-loop. One or two rows use half
+of ZA, so packed passes alternate between the halves and each stores the sums of the
+pass before it, as the one-row Q4 kernel does with its K-blocks.
+
 Small calls are ruled by what crosses between the core and the unit rather than
 by the K-loop. Whether a store is plain, scaled or runs an op-graph is settled on
 the core when the output is described, since comparing beta in streaming code

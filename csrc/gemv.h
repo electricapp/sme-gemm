@@ -90,13 +90,14 @@ static inline GemvStore gemv_store(T beta, int read_dst, const Ep *ep) {
 // quad per A load (`steps` even, pa its 16 bytes).
 template <class A, size_t R, size_t B, bool Two = false>
 SME_INLINE void gemv_steps(const uint8_t *b, size_t per_band, GemvRows<typename A::T> a,
-                           size_t step0, size_t steps, svcount_t pn, svbool_t pa,
+                           size_t step0, size_t steps, uint32_t buf, svcount_t pn, svbool_t pa,
                            svbool_t pa2) __arm_streaming __arm_inout("za") {
     static_assert(R >= 1 && R <= GEMV_ROWS_MAX && B >= 1 && B <= GEMV_BANDS);
     static_assert(!Two || sizeof(typename A::Acc) == 2);
     using T = typename A::T;
     constexpr size_t kStep = 4 * sizeof(typename A::Acc), kLoop = Two ? 2 * kStep : kStep;
     size_t ob = step0 * 256, oa = step0 * kStep, oa2 = oa + 16;
+    uint32_t g0 = 4 * buf; // rows 0 and 2 from here, rows 1 and 3 eight groups on (gemv_set)
     // clang-format off
 #define GEMV_LD(j, z0, z1, z2, z3)                                                                 \
     ".if %c[B] > " #j "\n"                                                                         \
@@ -134,27 +135,27 @@ SME_INLINE void gemv_steps(const uint8_t *b, size_t per_band, GemvRows<typename 
     GEMV_LD(2, 18, 22, 26, 30) GEMV_LD(3, 19, 23, 27, 31)
 #define GEMV_ASM(OP, ZA, ZN)                                                                       \
     __asm__ volatile(                                                                              \
-        "mov w8, #0\n mov w9, #8\n"                                                                \
+        "mov w8, %w[g0]\n add w9, w8, #8\n"                                                        \
         GEMV_CLR(1, 17, 21, 25, 29) GEMV_CLR(2, 18, 22, 26, 30) GEMV_CLR(3, 19, 23, 27, 31)        \
         "1:\n"                                                                                     \
         GEMV_LDS                                                                                   \
         GEMV_ROW(OP, ZA, ZN, 0, w8, 0, 1, 2, 3, 0, 4)                                              \
-        GEMV_ROW(OP, ZA, ZN, 1, w8, 4, 5, 6, 7, 1, 5)                                              \
-        GEMV_ROW(OP, ZA, ZN, 2, w9, 0, 1, 2, 3, 2, 6)                                              \
+        GEMV_ROW(OP, ZA, ZN, 1, w9, 0, 1, 2, 3, 1, 5)                                              \
+        GEMV_ROW(OP, ZA, ZN, 2, w8, 4, 5, 6, 7, 2, 6)                                              \
         GEMV_ROW(OP, ZA, ZN, 3, w9, 4, 5, 6, 7, 3, 7)                                              \
         "add %[ob], %[ob], #256\n"                                                                 \
         ".if %c[two]\n"                                                                            \
         GEMV_LDS                                                                                   \
         GEMV_ROW2(OP, ZA, ZN, 0, w8, 0, 1, 2, 3, 0)                                                \
-        GEMV_ROW2(OP, ZA, ZN, 1, w8, 4, 5, 6, 7, 1)                                                \
-        GEMV_ROW2(OP, ZA, ZN, 2, w9, 0, 1, 2, 3, 2)                                                \
+        GEMV_ROW2(OP, ZA, ZN, 1, w9, 0, 1, 2, 3, 1)                                                \
+        GEMV_ROW2(OP, ZA, ZN, 2, w8, 4, 5, 6, 7, 2)                                                \
         GEMV_ROW2(OP, ZA, ZN, 3, w9, 4, 5, 6, 7, 3)                                                \
         "add %[ob], %[ob], #256\n"                                                                 \
         ".endif\n"                                                                                 \
         "add %[oa], %[oa], #%c[loop]\n add %[oa2], %[oa2], #%c[loop]\n"                            \
         "subs %[s], %[s], #1\n b.ne 1b\n"                                                          \
         : [ob] "+r"(ob), [oa] "+r"(oa), [oa2] "+r"(oa2), [s] "+r"(steps)                           \
-        : [b0] "r"(b), [b1] "r"(b + (B > 1 ? per_band : 0)),                                       \
+        : [g0] "r"(g0), [b0] "r"(b), [b1] "r"(b + (B > 1 ? per_band : 0)),                        \
           [b2] "r"(b + (B > 2 ? 2 * per_band : 0)), [b3] "r"(b + (B > 3 ? 3 * per_band : 0)),      \
           [a0] "r"(a.row(0)), [a1] "r"(a.row(R > 1 ? 1 : 0)), [a2] "r"(a.row(R > 2 ? 2 : 0)),      \
           [a3] "r"(a.row(R > 3 ? 3 : 0)), [pn] "Uph"(pn), [pa] "Upl"(pa), [pa2] "Upl"(pa2),        \
@@ -220,6 +221,13 @@ template <class Acc> SME_INLINE auto gemv_group(uint32_t w) __arm_streaming __ar
         return svread_za64_s64_vg1x4(w);
 }
 
+// The set gemv_steps sums row r into. Sets 0 and 2 lie in ZA64 tiles 0-3 and sets 1
+// and 3 in tiles 4-7, so one ZERO clears either pair: one or two rows have a pair per
+// buffer, three or four take both.
+SME_INLINE uint32_t gemv_set(size_t r, uint32_t buf) __arm_streaming_compatible {
+    return r < 2 ? (uint32_t)(2 * r) + buf : (uint32_t)(2 * (r - 2)) + 1;
+}
+
 // Sums set s's phases into bands [j0, j0 + nb) of row r and hands them to
 // out.store(r, first column, va, vb, vector...), Out::kVecs bands at a time.
 template <class A, class Out>
@@ -270,21 +278,38 @@ __arm_locally_streaming __arm_new("za") static void gemv_packed_rows(Out out,
     svbool_t pat2 = svwhilelt_b8((uint64_t)16, (uint64_t)a_rem);
     for (size_t r = 0; r < R; r++)
         sme_touch(a.row(r), k * sizeof(T));
-    for (size_t j = j_lo; j < j_hi; j += GEMV_BANDS) {
+    // Reading a ZA group waits for the FMLAs still in flight into it, so a pass that
+    // stored its own sums would drain the unit every time, as long as the K-loop itself
+    // at small K. Up to two rows leave half of ZA free: passes alternate between the
+    // halves, and each stores the sums of the pass before.
+    constexpr bool kBuffered = R <= 2;
+    auto store = [&] [[gnu::always_inline]] (size_t j,
+                                             uint32_t buf) __arm_streaming __arm_in("za") {
         size_t nb = j_hi - j < GEMV_BANDS ? j_hi - j : GEMV_BANDS;
+        for (size_t r = 0; r < R; r++)
+            gemv_finish<A>(out, gemv_set(r, buf), r, j, nb, va, vb);
+    };
+    uint32_t buf = 0;
+    for (size_t j = j_lo; j < j_hi; j += GEMV_BANDS) {
         const uint8_t *b = (const uint8_t *)b_pack + (j - j_lo) * per_band;
         auto pass = [&] [[gnu::always_inline]] (auto bands) __arm_streaming __arm_inout("za") {
             constexpr size_t B = decltype(bands)::value;
             size_t pairs = 0;
             if constexpr (sizeof(typename A::Acc) == 2) {
                 pairs = full & ~(size_t)1;
-                gemv_steps<A, R, B, true>(b, per_band, a, 0, pairs, pn, svptrue_b8(), svptrue_b8());
+                gemv_steps<A, R, B, true>(b, per_band, a, 0, pairs, buf, pn, svptrue_b8(),
+                                          svptrue_b8());
             }
-            gemv_steps<A, R, B>(b, per_band, a, pairs, full - pairs, pn, pa, svptrue_b8());
-            if (tail) gemv_steps<A, R, B>(b, per_band, a, full, 1, pnt, pat, pat2);
+            gemv_steps<A, R, B>(b, per_band, a, pairs, full - pairs, buf, pn, pa, svptrue_b8());
+            if (tail) gemv_steps<A, R, B>(b, per_band, a, full, 1, buf, pnt, pat, pat2);
         };
-        svzero_za();
-        switch (nb) {
+        if (!kBuffered)
+            svzero_za();
+        else if (buf)
+            svzero_mask_za(0xF0);
+        else
+            svzero_mask_za(0x0F);
+        switch (j_hi - j) {
             case 1:
                 pass(Bands<1>{});
                 break;
@@ -298,9 +323,15 @@ __arm_locally_streaming __arm_new("za") static void gemv_packed_rows(Out out,
                 pass(Bands<4>{});
                 break;
         }
-        for (size_t r = 0; r < R; r++)
-            gemv_finish<A>(out, (uint32_t)r, r, j, nb, va, vb);
+        if (!kBuffered) {
+            store(j, 0);
+        } else {
+            if (j > j_lo) store(j - GEMV_BANDS, buf ^ 1);
+            buf ^= 1;
+        }
     }
+    if (kBuffered && j_hi > j_lo)
+        store(j_lo + (j_hi - j_lo - 1) / GEMV_BANDS * GEMV_BANDS, buf ^ 1);
 }
 
 // m <= GEMV_ROWS_MAX rows against packed bands [j_lo, j_hi).
