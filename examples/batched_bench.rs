@@ -29,7 +29,18 @@ fn best_interleaved(fs: &mut [&mut dyn FnMut()]) -> Vec<f64> {
     best
 }
 
+/// Bring the clocks up before the first timed row.
+fn warmup() {
+    let n = 512;
+    let (a, b) = (vec![f16::ONE; n * n], vec![f16::ONE; n * n]);
+    let mut c = vec![f16::ZERO; n * n];
+    for _ in 0..1000 {
+        matmul_f16(&a, &b, &mut c, n, n, n, Accum::F16);
+    }
+}
+
 fn main() {
+    warmup();
     // (m, n, k, count)
     let cases: &[(usize, usize, usize, usize)] = &[
         (16, 16, 16, 256),
