@@ -51,18 +51,32 @@ static inline int use_cols(size_t m, size_t n, size_t a_bytes) {
     return m <= 512 || (m <= 4096 && (n + 31) / 32 >= 64 && a_bytes <= ((size_t)8 << 20));
 }
 
-// Runs n_blocks blocks of n_d build units and n_g GEMM items each; block b lives
-// in slot b % RING_SLOTS. `ctr` holds 2*n_blocks + 2 zeroed counters.
-__attribute__((unused)) static void ring_run(size_t n_blocks, size_t n_d, size_t n_g,
-                                             std::atomic<size_t> *ctr,
+// body(w) for W workers; a lone one skips GCD.
+static inline void run_workers(size_t W, void (^body)(size_t w)) {
+    if (W == 1)
+        body(0);
+    else
+        dispatch_apply(W, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), body);
+}
+
+static inline size_t col_workers(bool spread, size_t n_units) {
+    return !spread ? 1 : n_units < 12 ? n_units : 12;
+}
+
+// Runs n_blocks blocks of n_d build units and n_g GEMM items each on up to
+// `workers` threads; block b lives in slot b % RING_SLOTS. `ctr` holds
+// 2*n_blocks + 2 zeroed counters.
+#define RING_WORKERS 64
+__attribute__((unused)) static void ring_run(size_t workers, size_t n_blocks, size_t n_d,
+                                             size_t n_g, std::atomic<size_t> *ctr,
                                              void (^build)(size_t blk, size_t unit),
                                              void (^gemm)(size_t blk, size_t item)) {
     std::atomic<size_t> *d_done = ctr, *g_done = d_done + n_blocks;
     std::atomic<size_t> *d_cur = g_done + n_blocks, *g_cur = d_cur + 1;
     size_t n_dt = n_blocks * n_d, n_gt = n_blocks * n_g;
     // Extra workers are harmless: a late one finds both cursors exhausted.
-    dispatch_apply(
-        n_gt < 64 ? n_gt : 64, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t w) {
+    run_workers(
+        n_gt < workers ? n_gt : workers, ^(size_t w) {
           (void)w;
           for (unsigned spins = 0;;) {
               size_t di = d_cur->load(std::memory_order_relaxed);

@@ -71,6 +71,11 @@ bool gemv_rows(GemvRows<T> *out, const T *a, long rs, long cs, size_t m, size_t 
 // either: the core has just written them, so the unit's loads would wait for it, as
 // long as the rest of a small call takes.
 enum class GemvStore : int { Plain, Scaled, Graph }; // acc, alpha*C + beta*acc, op-graph
+
+// Whether to go multi-core. Lower than gemm_spreads: a GEMV is bound on reading B.
+static inline bool gemv_spreads(size_t m, size_t n, size_t k) {
+    return ep_flops(m, n, k) >= ((uint64_t)1 << 21);
+}
 template <class T, class Ep>
 static inline GemvStore gemv_store(T beta, int read_dst, const Ep *ep) {
     if (ep && ep->n_nodes > 0) return GemvStore::Graph;

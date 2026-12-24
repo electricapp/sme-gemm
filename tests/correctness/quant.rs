@@ -162,8 +162,7 @@ fn i8_dequant_composable() {
 #[test]
 fn i16_dequant() {
     use sme_gemm::{Dequant, matmul_i16_dequant};
-    // Sizes that clear the SME_MIN_FLOPS threshold so the real i16 SME kernel
-    // runs (and exercises the dequant store), plus its M/N/K tails.
+    // Sizes with M/N/K tails.
     for &(m, n, k) in TAIL_SIZES {
         let mut s = 0x16d6_16d6_a5a5_0001 ^ ((m * 131 + n * 17 + k) as u64);
         // Bounded i16 inputs (|a|,|b| <= 64) keep the i64 accumulator small enough

@@ -17,6 +17,7 @@
 #include "epilogue.h"
 #include "gemv.h"
 #include "neon_act.h"
+#include "pack.h"
 #include "sme_tile.h"
 
 // Resident-bytes budget (A-block plus B-block) for run_streaming's cache
@@ -45,38 +46,32 @@ static inline double ep_nodes_scalar(const EpNode *nodes, uint32_t n_nodes, doub
                                      size_t j) {
     return ep_apply_nodes_scalar_f64(nodes, n_nodes, x, i, j);
 }
-// What one call's store does, decided once. A leading per-column bias
-// (ADD_COL) alone folds into ZA through rank-1 MOPAs before the K-loop and is
-// dropped from the graph, so a bias-only graph reverts to the direct store (the
-// accumulator domain matches the bias domain, so this is exact). It requires
-// beta == 1 and no read of C, and stays gated to bias-only: folding
-// bias+activation perturbs the store codegen.
-template <class T> struct FloatEpi {
-    const T *bias;       // folded ADD_COL operand, or NULL
-    const EpNode *nodes; // the graph left after the fold, NULL if none
-    uint32_t n_nodes;
-    EpColGraph::Maybe col; // the graph, when the column store can run it
-    int pure, read_dst;
-    T alpha, beta;
-};
-template <class T, class Ep>
-SME_INLINE FloatEpi<T> float_epi(const Ep *ep, T alpha, T beta,
-                                 int read_dst) __arm_streaming_compatible {
-    FloatEpi<T> e = {};
-    int fold =
-        ep && ep->n_nodes == 1 && beta == (T)1 && !read_dst && ep->nodes[0].op == EP_OP_ADD_COL;
-    e.bias = fold ? (const T *)ep->nodes[0].ptr : NULL;
-    if (!fold && ep && ep->n_nodes > 0) {
-        e.nodes = ep->nodes;
-        e.n_nodes = ep->n_nodes;
-        e.col = EpColGraph::of(e.nodes, e.n_nodes);
+// What one call's store does, decided once on the core. A lone ADD_COL bias (beta 1,
+// C not read) folds into ZA ahead of the K-loop and leaves a plain store.
+template <class T> struct FloatEpi : Combine<T> {
+    const T *bias = NULL;       // folded bias
+    const EpNode *nodes = NULL; // graph left after the fold
+    uint32_t n_nodes = 0;
+    EpColGraph::Maybe col = {}; // set if the column store can run it
+    bool pure = true;           // C = acc
+
+    // C = nodes(acc), no fold.
+    FloatEpi(const EpNode *nodes_, uint32_t n_nodes_)
+        : nodes(n_nodes_ ? nodes_ : NULL), n_nodes(n_nodes_), pure(!n_nodes_) {}
+    template <class Ep>
+    FloatEpi(const Ep *ep, T alpha_, T beta_, int read_dst) : Combine<T>(alpha_, beta_, read_dst) {
+        if (!ep || ep->n_nodes == 0) {
+            pure = this->plain();
+        } else if (this->plain() && ep->n_nodes == 1 && ep->nodes[0].op == EP_OP_ADD_COL) {
+            bias = (const T *)ep->nodes[0].ptr;
+        } else {
+            nodes = ep->nodes;
+            n_nodes = ep->n_nodes;
+            col = EpColGraph::of(nodes, n_nodes);
+            pure = false;
+        }
     }
-    e.pure = beta == (T)1 && !read_dst && !e.n_nodes;
-    e.read_dst = read_dst;
-    e.alpha = alpha;
-    e.beta = beta;
-    return e;
-}
+};
 
 // Zero ZA, then seed the live quadrants with the bias row through rank-1 MOPAs
 // (ones x bias): the lo bias half inits tiles 0 and 2, the hi half 1 and 3, and
@@ -120,13 +115,17 @@ SME_INLINE void quad_init(const FloatEpi<T> &e, size_t n0, size_t n, size_t nc,
 // pressure spills the per-tile state of every path.
 enum class QuadC { Any, Rows, ColsEp };
 
+// The store a tile loop is compiled for: C = acc, a graph or alpha/beta, or a graph
+// over beta*acc. Plain keeps epilogue setup out of small GEMMs' prologues.
+enum class QuadOp { Plain, Graph, Scaled };
+
 // A tile loop nest's configuration, fixed per call so each combination is its
 // own code: the layouts its store covers (L), whether it runs super-tile pairs
-// (C with one N-band), and whether a graph store applies beta (Scale; false
-// when beta is 1, which drops a vector op per slice).
-template <QuadC L_, bool Pair_, bool Scale_> struct QuadCfg {
+// (C with one N-band), and what the store does.
+template <QuadC L_, bool Pair_, QuadOp Op_> struct QuadCfg {
     static constexpr QuadC L = L_;
-    static constexpr bool Pair = Pair_, Scale = Scale_;
+    static constexpr QuadOp Op = Op_;
+    static constexpr bool Pair = Pair_, Scale = Op_ == QuadOp::Scaled;
     // quad_dispatch pairs exactly the calls with n <= W, ColsEp aside (it
     // never pairs): an unpaired Any / Rows nest always has n > W.
     static constexpr bool Wide = !Pair_ && L_ != QuadC::ColsEp;
@@ -134,16 +133,15 @@ template <QuadC L_, bool Pair_, bool Scale_> struct QuadCfg {
 
 // Call f(QuadCfg) for C's layout, width and epilogue. ColsEp is the test
 // quad_store<Any> would make on every tile; Rows fixes the layout.
-template <bool Rows = false, class T, class Ep, class F>
-static inline void quad_dispatch(long dst_rs, size_t n, const Ep *ep, T alpha, T beta, int read_dst,
-                                 F &&f) {
-    FloatEpi<T> e = float_epi(ep, alpha, beta, read_dst);
-    bool scale = e.n_nodes && beta != (T)1;
+template <bool Rows = false, class T, class F>
+static inline void quad_dispatch(long dst_rs, size_t n, const FloatEpi<T> &e, F &&f) {
     auto go = [&]<QuadC L, bool Pair>() {
-        if (scale)
-            f(QuadCfg<L, Pair, true>{});
+        if (e.pure)
+            f(QuadCfg<L, Pair, QuadOp::Plain>{});
+        else if (e.n_nodes && e.scales)
+            f(QuadCfg<L, Pair, QuadOp::Scaled>{});
         else
-            f(QuadCfg<L, Pair, false>{});
+            f(QuadCfg<L, Pair, QuadOp::Graph>{});
     };
     bool pair = n <= 64 / sizeof(T);
     if constexpr (Rows) {
@@ -152,7 +150,10 @@ static inline void quad_dispatch(long dst_rs, size_t n, const Ep *ep, T alpha, T
         else
             go.template operator()<QuadC::Rows, false>();
     } else if (dst_rs == 1 && e.n_nodes && e.col) {
-        go.template operator()<QuadC::ColsEp, false>();
+        if (e.scales)
+            f(QuadCfg<QuadC::ColsEp, false, QuadOp::Scaled>{});
+        else
+            f(QuadCfg<QuadC::ColsEp, false, QuadOp::Graph>{});
     } else if (pair) {
         go.template operator()<QuadC::Any, true>();
     } else {
@@ -160,22 +161,44 @@ static inline void quad_dispatch(long dst_rs, size_t n, const Ep *ep, T alpha, T
     }
 }
 
+// Cell-by-cell store: strided C, or a col-major graph with a TENSOR operand.
+template <int X, class T>
+SME_RARE_STORE void quad_store_scalar(T *cell, long dst_cs, long dst_rs, size_t m0, size_t n0,
+                                      size_t mr, size_t nc,
+                                      const FloatEpi<T> &e) __arm_streaming __arm_in("za") {
+    constexpr size_t W = 64 / sizeof(T);
+    T scratch[4 * W * W];
+    quad_to_scratch<X>(scratch);
+    T alpha = e.alpha(), beta = e.beta();
+    for (size_t r = 0; r < mr; r++)
+        for (size_t c = 0; c < nc; c++) {
+            T ab = scratch[r * 2 * W + c] * beta;
+            if (e.n_nodes) ab = ep_nodes_scalar(e.nodes, e.n_nodes, ab, m0 + r, n0 + c);
+            T *p = cell + (long)r * dst_rs + (long)c * dst_cs;
+            *p = e.reads ? alpha * *p + ab : ab;
+        }
+}
+
 // Store the live mr x nc corner of super-tile (m0, n0) to C:
-// C = alpha*C + nodes(beta*acc), for the layouts L covers. X = 1 stores the
-// second super-tile of a pair (tiles t ^ 1). Scale applies beta to a graph
-// store; false when beta is 1 (epilogue_tile.h).
-template <QuadC L = QuadC::Any, int X = 0, bool Scale = true, class T>
+// C = alpha*C + nodes(beta*acc), for the layouts and operation Cfg covers. X = 1
+// stores the second super-tile of a pair (tiles t ^ 1).
+template <class Cfg, int X = 0, class T>
 SME_INLINE void quad_store(T *dst, long dst_cs, long dst_rs, size_t m0, size_t n0, size_t mr,
                            size_t nc, const FloatEpi<T> &e, Vec<T> va,
                            Vec<T> vb) __arm_streaming __arm_in("za") {
     constexpr size_t W = 64 / sizeof(T);
-    constexpr bool kRows = L == QuadC::Rows;
+    constexpr QuadC L = Cfg::L;
+    constexpr bool kRows = L == QuadC::Rows, Scale = Cfg::Scale;
+    if constexpr (Cfg::Op == QuadOp::Plain) {
+        quad_store_raw<kRows, X>(dst, dst_cs, dst_rs, m0, n0, mr, nc);
+        return;
+    }
     svbool_t p = ptrue<sizeof(T)>();
     size_t mr_lo = mr < W ? mr : W, mr_hi = mr > W ? mr - W : 0;
     size_t nc_lo = nc < W ? nc : W, nc_hi = nc > W ? nc - W : 0;
     const EpNode *nodes = e.nodes;
     uint32_t n_nodes = e.n_nodes;
-    int read_dst = e.read_dst;
+    int read_dst = e.reads;
     if constexpr (L == QuadC::ColsEp) {
         // Node-major: read the live ZA columns in 4-column blocks and dispatch
         // each node once per block across both M halves.
@@ -189,8 +212,9 @@ SME_INLINE void quad_store(T *dst, long dst_cs, long dst_rs, size_t m0, size_t n
                                  nc, vb, va, read_dst, *e.col, m0, n0);
         return;
     }
-    if (e.pure) {
-        quad_store_raw<kRows, X>(dst, dst_cs, dst_rs, m0, n0, mr, nc);
+    if (!kRows && ((dst_rs != 1 && dst_cs != 1) || (dst_rs == 1 && n_nodes))) {
+        quad_store_scalar<X>(dst + (long)m0 * dst_rs + (long)n0 * dst_cs, dst_cs, dst_rs, m0, n0,
+                             mr, nc, e);
         return;
     }
     if (!kRows && dst_rs == 1) {
@@ -204,29 +228,15 @@ SME_INLINE void quad_store(T *dst, long dst_cs, long dst_rs, size_t m0, size_t n
             nc, [&] [[gnu::always_inline]] (auto zl, auto zh, uint32_t s,
                                             size_t c) __arm_streaming __arm_in("za") {
                 T *col = dst + (long)(n0 + c) * dst_cs + (long)m0, *colh = col + hw;
-                Vec<T> accl = za_col<zl, T>(s), acch = za_col<zh, T>(s);
-                if (n_nodes) {
-                    // A graph the column store cannot run (a TENSOR operand
-                    // read down a column is a gather): go scalar.
-                    T tmp[2 * W];
-                    svst1(plo, tmp, accl);
-                    svst1(phi, tmp + W, acch);
-                    for (size_t r = 0; r < mr; r++) {
-                        T v = ep_nodes_scalar(nodes, n_nodes, tmp[r] * e.beta, m0 + r, n0 + c);
-                        T *cell = col + (long)r * dst_rs;
-                        *cell = read_dst ? e.alpha * *cell + v : v;
-                    }
-                } else {
-                    Vec<T> lo = svmul_x(p, accl, vb), hi = svmul_x(p, acch, vb);
-                    if (read_dst) {
-                        lo = svmla_x(p, lo, svld1(plo, col), va);
-                        hi = svmla_x(p, hi, svld1(phi, colh), va);
-                    }
-                    svst1(plo, col, lo);
-                    svst1(phi, colh, hi);
+                Vec<T> lo = svmul_x(p, za_col<zl, T>(s), vb), hi = svmul_x(p, za_col<zh, T>(s), vb);
+                if (read_dst) {
+                    lo = svmla_x(p, lo, svld1(plo, col), va);
+                    hi = svmla_x(p, hi, svld1(phi, colh), va);
                 }
+                svst1(plo, col, lo);
+                svst1(phi, colh, hi);
             });
-    } else if (kRows || dst_cs == 1) {
+    } else {
         svbool_t plo = whilelt<sizeof(T)>(0, nc_lo), phi = whilelt<sizeof(T)>(0, nc_hi);
         if (n_nodes) {
             // Node-major: read the live ZA half-rows in 4-row blocks and dispatch
@@ -253,17 +263,6 @@ SME_INLINE void quad_store(T *dst, long dst_cs, long dst_rs, size_t m0, size_t n
                 svst1(plo, rp, lo);
                 svst1(phi, rph, hi);
             });
-    } else {
-        // Fully general strides: through a scratch, scalar combine. Rare.
-        T scratch[4 * W * W];
-        quad_to_scratch<X>(scratch);
-        for (size_t r = 0; r < mr; r++)
-            for (size_t c = 0; c < nc; c++) {
-                T ab = scratch[r * 2 * W + c] * e.beta;
-                if (n_nodes) ab = ep_nodes_scalar(nodes, n_nodes, ab, m0 + r, n0 + c);
-                T *cell = dst + (long)(m0 + r) * dst_rs + (long)(n0 + c) * dst_cs;
-                *cell = read_dst ? e.alpha * *cell + ab : ab;
-            }
     }
 }
 
@@ -319,8 +318,6 @@ SME_INLINE void pair_tiles(T *dst, long dst_cs, long dst_rs, size_t m, size_t n,
                            Acc2 acc2, Acc1 acc1) __arm_streaming __arm_inout("za") {
     constexpr size_t W = 64 / sizeof(T);
     constexpr bool kRows = std::is_same_v<Stats, RowStats<T>>;
-    constexpr QuadC L = Cfg::L;
-    constexpr bool S = Cfg::Scale;
     for (size_t mt = mt_lo; mt < mt_hi; mt += 2) {
         size_t m0 = mt * 2 * W, mr0 = m - m0 < 2 * W ? m - m0 : 2 * W;
         if (mt + 1 < mt_hi) {
@@ -328,8 +325,8 @@ SME_INLINE void pair_tiles(T *dst, long dst_cs, long dst_rs, size_t m, size_t n,
             quad_init<0, true>(e, 0, n, n, mr0);
             quad_init<1, false>(e, 0, n, n, mr1);
             acc2(mt, mr1 > W);
-            quad_store<L, 0, S>(dst, dst_cs, dst_rs, m0, 0, mr0, n, e, va, vb);
-            quad_store<L, 1, S>(dst, dst_cs, dst_rs, m1, 0, mr1, n, e, va, vb);
+            quad_store<Cfg, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, e, va, vb);
+            quad_store<Cfg, 1>(dst, dst_cs, dst_rs, m1, 0, mr1, n, e, va, vb);
             if constexpr (kRows) {
                 reduce_rows(dst, m0, mr0, n, stats);
                 reduce_rows(dst, m1, mr1, n, stats);
@@ -337,7 +334,7 @@ SME_INLINE void pair_tiles(T *dst, long dst_cs, long dst_rs, size_t m, size_t n,
         } else {
             quad_init(e, 0, n, n, mr0);
             acc1(mt, mr0 > W);
-            quad_store<L, 0, S>(dst, dst_cs, dst_rs, m0, 0, mr0, n, e, va, vb);
+            quad_store<Cfg, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, e, va, vb);
             if constexpr (kRows) reduce_rows(dst, m0, mr0, n, stats);
         }
     }
@@ -391,18 +388,17 @@ template <class T, class Ep> struct FloatRows {
 // row-major by construction: the store never reads dst_cs, and all of N is one
 // block so each M-tile's rows are finished before they are reduced. A Pair
 // config runs a C of one N-band (n <= W) as super-tile pairs.
-template <class Cfg, class T, class Ep, class Stats>
+template <class Cfg, class T, class Stats>
 SME_INLINE void packed_tiles(T *dst, long dst_cs, long dst_rs, const T *a_pack, const T *b_pack,
                              size_t m, size_t n, size_t mt_lo, size_t mt_hi, size_t nt_lo,
-                             size_t nt_hi, size_t k, T alpha, T beta, int read_dst, const Ep *ep,
+                             size_t nt_hi, size_t k, const FloatEpi<T> &e,
                              Stats stats) __arm_streaming __arm_inout("za") {
     using A = Mopa<T, T>;
     constexpr size_t W = A::kTile;
     constexpr bool kRows = std::is_same_v<Stats, RowStats<T>>;
     static_assert(kRows == (Cfg::L == QuadC::Rows));
-    const Vec<T> va = Sve<T>::dup(alpha), vb = Sve<T>::dup(beta);
+    const Vec<T> va = e.va(), vb = e.vb();
     size_t per_tile = ep_cmul(k, W);
-    FloatEpi<T> e = float_epi(ep, alpha, beta, read_dst);
     if constexpr (Cfg::Pair) {
         // One N-band: b_pack's band 0.
         pair_tiles<Cfg>(
@@ -444,8 +440,7 @@ SME_INLINE void packed_tiles(T *dst, long dst_cs, long dst_rs, const T *a_pack, 
                     size_t n0 = nt * 2 * W, nc = n - n0 < 2 * W ? n - n0 : 2 * W;
                     quad_init(e, n0, n, nc, mr);
                     quad_accumulate<A, FloatK<T>>(k, a_lo, a_hi, b_lo, b_hi, mr > W, nc > W);
-                    quad_store<Cfg::L, 0, Cfg::Scale>(dst, dst_cs, dst_rs, m0, n0, mr, nc, e, va,
-                                                      vb);
+                    quad_store<Cfg>(dst, dst_cs, dst_rs, m0, n0, mr, nc, e, va, vb);
                 }
                 if constexpr (kRows) reduce_rows(dst, m0, mr, n, stats);
             }
@@ -457,43 +452,43 @@ SME_INLINE void packed_tiles(T *dst, long dst_cs, long dst_rs, const T *a_pack, 
 // owns -- (0, n_tiles) for the whole problem, or a slice for the N-parallel
 // paths -- and b_pack points at super-tile nt_lo's bands. Super-tiles are
 // independent (no cross-tile state), so any chunk granularity is safe.
-template <class Cfg, class T, class Ep>
+template <class Cfg, class T>
 __arm_locally_streaming __arm_new("za") static void streaming_tiles(
     T *dst, long dst_cs, long dst_rs, const T *a_pack, const T *b_pack, size_t m, size_t n,
-    size_t mt_lo, size_t mt_hi, size_t nt_lo, size_t nt_hi, size_t k, T alpha, T beta, int read_dst,
-    const Ep *ep) {
-    packed_tiles<Cfg>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, mt_lo, mt_hi, nt_lo, nt_hi, k,
-                      alpha, beta, read_dst, ep, NoRowStats{});
+    size_t mt_lo, size_t mt_hi, size_t nt_lo, size_t nt_hi, size_t k, const FloatEpi<T> &e) {
+    packed_tiles<Cfg>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, mt_lo, mt_hi, nt_lo, nt_hi, k, e,
+                      NoRowStats{});
 }
 template <class T, class Ep>
 static inline void run_streaming(T *dst, long dst_cs, long dst_rs, const T *a_pack, const T *b_pack,
                                  size_t m, size_t n, size_t mt_lo, size_t mt_hi, size_t nt_lo,
                                  size_t nt_hi, size_t k, T alpha, T beta, int read_dst,
                                  const Ep *ep) {
-    quad_dispatch(dst_rs, n, ep, alpha, beta, read_dst, [&](auto cfg) {
+    const FloatEpi<T> e(ep, alpha, beta, read_dst);
+    quad_dispatch(dst_rs, n, e, [&](auto cfg) {
         streaming_tiles<decltype(cfg)>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, mt_lo, mt_hi,
-                                       nt_lo, nt_hi, k, alpha, beta, read_dst, ep);
+                                       nt_lo, nt_hi, k, e);
     });
 }
 
 // M-tiles [mt_lo, mt_hi) of C = nodes(beta*A@B) into dense row-major C (row
 // stride n) across all of N, writing each finished row's sum and max.
-template <class Cfg, class T, class Ep>
+template <class Cfg, class T>
 __arm_locally_streaming __arm_new("za") static void rows_tiles(T *dst, const T *a_pack,
                                                                const T *b_pack, size_t m, size_t n,
                                                                size_t mt_lo, size_t mt_hi, size_t k,
-                                                               T beta, const Ep *ep,
+                                                               const FloatEpi<T> &e,
                                                                RowStats<T> stats) {
     size_t n_tiles = (n + 128 / sizeof(T) - 1) / (128 / sizeof(T));
-    packed_tiles<Cfg>(dst, 1, (long)n, a_pack, b_pack, m, n, mt_lo, mt_hi, 0, n_tiles, k, (T)0,
-                      beta, 0, ep, stats);
+    packed_tiles<Cfg>(dst, 1, (long)n, a_pack, b_pack, m, n, mt_lo, mt_hi, 0, n_tiles, k, e, stats);
 }
 template <class T, class Ep>
 static inline void run_rows(T *dst, const T *a_pack, const T *b_pack, size_t m, size_t n,
                             size_t mt_lo, size_t mt_hi, size_t k, T beta, const Ep *ep,
                             RowStats<T> stats) {
-    quad_dispatch<true>((long)n, n, ep, (T)0, beta, 0, [&](auto cfg) {
-        rows_tiles<decltype(cfg)>(dst, a_pack, b_pack, m, n, mt_lo, mt_hi, k, beta, ep, stats);
+    const FloatEpi<T> e(ep, (T)0, beta, 0);
+    quad_dispatch<true>((long)n, n, e, [&](auto cfg) {
+        rows_tiles<decltype(cfg)>(dst, a_pack, b_pack, m, n, mt_lo, mt_hi, k, e, stats);
     });
 }
 
@@ -501,16 +496,15 @@ static inline void run_rows(T *dst, const T *a_pack, const T *b_pack, size_t m, 
 // straight from row-major rhs -- B[d, n0..] is already contiguous, so no B pack.
 // Targets the small regime where the parallel path's dispatch and full A/B
 // packing dwarf the compute.
-template <class Cfg, class T, class Ep>
+template <class Cfg, class T>
 __arm_locally_streaming __arm_new("za") static void small_tiles(
     T *dst, long dst_cs, long dst_rs, const T *a_pack, const T *rhs, long rhs_rs, size_t m,
-    size_t n, size_t k, size_t mt_lo, size_t mt_hi, T alpha, T beta, int read_dst, const Ep *ep) {
+    size_t n, size_t k, size_t mt_lo, size_t mt_hi, const FloatEpi<T> &e) {
     using A = Mopa<T, T>;
     constexpr size_t W = A::kTile;
-    const Vec<T> va = Sve<T>::dup(alpha), vb = Sve<T>::dup(beta);
+    const Vec<T> va = e.va(), vb = e.vb();
     size_t per_tile = ep_cmul(k, W);
     size_t n_tiles = (n + 2 * W - 1) / (2 * W);
-    FloatEpi<T> e = float_epi(ep, alpha, beta, read_dst);
     if constexpr (Cfg::Pair) {
         // One N-band, B's first n columns.
         svbool_t pb = whilelt<sizeof(T)>(0, n);
@@ -542,7 +536,7 @@ __arm_locally_streaming __arm_new("za") static void small_tiles(
             const T *b0 = rhs + (long)n0, *b1 = vc1 ? b0 + W : b0;
             quad_init(e, n0, n, nc, mr);
             quad_accumulate_rowb<A, 2>(k, a_lo, a_hi, b0, b1, rhs_rs, pb0, pb1, mr > W, nc > W);
-            quad_store<Cfg::L, 0, Cfg::Scale>(dst, dst_cs, dst_rs, m0, n0, mr, nc, e, va, vb);
+            quad_store<Cfg>(dst, dst_cs, dst_rs, m0, n0, mr, nc, e, va, vb);
         }
     }
 }
@@ -550,44 +544,29 @@ template <class T, class Ep>
 static inline void run_small(T *dst, long dst_cs, long dst_rs, const T *a_pack, const T *rhs,
                              long rhs_rs, size_t m, size_t n, size_t k, size_t mt_lo, size_t mt_hi,
                              T alpha, T beta, int read_dst, const Ep *ep) {
-    quad_dispatch(dst_rs, n, ep, alpha, beta, read_dst, [&](auto cfg) {
+    const FloatEpi<T> e(ep, alpha, beta, read_dst);
+    quad_dispatch(dst_rs, n, e, [&](auto cfg) {
         small_tiles<decltype(cfg)>(dst, dst_cs, dst_rs, a_pack, rhs, rhs_rs, m, n, k, mt_lo, mt_hi,
-                                   alpha, beta, read_dst, ep);
+                                   e);
     });
 }
 
 // One row-major batch item (C = nodes(A@B), overwrite), already in streaming
 // mode. B is read straight from the row-major input, and each W-row A band is
-// transposed through ZA tile 0 into `a_scr` ([2][k][W]) -- a load into a tile
-// row comes back out as a column.
-template <class T>
+// transposed through ZA into `a_scr` ([2][k][W]).
+template <class Cfg, class T>
 static void batch_one(T *dst, const T *a, const T *b, T *a_scr, size_t m, size_t n, size_t k,
-                      size_t m_tiles, size_t n_tiles, const EpNode *nodes,
-                      uint32_t n_nodes) __arm_streaming __arm_inout("za") {
+                      size_t m_tiles, size_t n_tiles,
+                      const FloatEpi<T> &e) __arm_streaming __arm_inout("za") {
     using A = Mopa<T, T>;
     constexpr size_t W = A::kTile;
-    svbool_t p = ptrue<sizeof(T)>();
     const Vec<T> va = Sve<T>::zero(), vb = Sve<T>::dup(1);
-    FloatEpi<T> e = {};
-    e.nodes = n_nodes ? nodes : NULL;
-    e.n_nodes = n_nodes;
-    e.pure = !n_nodes;
-    e.beta = 1;
     size_t per_band = ep_cmul(k, W);
     const T *a_lo = a_scr, *a_hi = a_scr + per_band;
     for (size_t mt = 0; mt < m_tiles; mt++) {
         size_t m0 = mt * 2 * W, mr = m - m0 < 2 * W ? m - m0 : 2 * W;
-        for (size_t d0 = 0; d0 < k; d0 += W) {
-            size_t dc = k - d0 < W ? k - d0 : W;
-            svbool_t pk = whilelt<sizeof(T)>(0, dc);
-            for (size_t band = 0; band < 2; band++) {
-                svzero_za();
-                for (size_t r = band * W; r < mr && r < band * W + W; r++)
-                    za_ld_row<0>((uint32_t)(r - band * W), pk, a + (m0 + r) * k + d0);
-                for (size_t c = 0; c < dc; c++)
-                    za_st_col<0>((uint32_t)c, p, a_scr + band * per_band + (d0 + c) * W);
-            }
-        }
+        pack_band_za<A>(a_scr, a + m0 * k, (long)k, k, mr < W ? mr : W);
+        if (mr > W) pack_band_za<A>(a_scr + per_band, a + (m0 + W) * k, (long)k, k, mr - W);
         for (size_t nt = 0; nt < n_tiles; nt++) {
             size_t n0 = nt * 2 * W, nc = n - n0 < 2 * W ? n - n0 : 2 * W;
             svbool_t pbl = whilelt<sizeof(T)>(n0, n);
@@ -596,20 +575,20 @@ static void batch_one(T *dst, const T *a, const T *b, T *a_scr, size_t m, size_t
             svzero_za();
             quad_accumulate_rowb<A, 2>(k, a_lo, a_hi, b_lo, b_hi, (long)n, pbl, pbh, mr > W,
                                        nc > W);
-            quad_store<QuadC::Rows, 0, false>(dst, 1, (long)n, m0, n0, mr, nc, e, va, vb);
+            quad_store<Cfg>(dst, 1, (long)n, m0, n0, mr, nc, e, va, vb);
         }
     }
 }
 
-template <class T>
+template <class Cfg, class T>
 __arm_locally_streaming __arm_new("za") static void run_batched(size_t count, T *dst, const T *lhs,
                                                                 const T *rhs, T *a_scr, size_t m,
                                                                 size_t n, size_t k, size_t m_tiles,
-                                                                size_t n_tiles, const EpNode *nodes,
-                                                                uint32_t n_nodes) {
+                                                                size_t n_tiles,
+                                                                const FloatEpi<T> &e) {
     for (size_t bi = 0; bi < count; bi++)
-        batch_one(dst + bi * m * n, lhs + bi * m * k, rhs + bi * k * n, a_scr, m, n, k, m_tiles,
-                  n_tiles, nodes, n_nodes);
+        batch_one<Cfg>(dst + bi * m * n, lhs + bi * m * k, rhs + bi * k * n, a_scr, m, n, k,
+                       m_tiles, n_tiles, e);
 }
 
 // `count` independent row-major C_i = nodes(A_i @ B_i) of one shape in ONE
@@ -622,13 +601,18 @@ static int run_batched_ep(size_t count, size_t m, size_t n, size_t k, T *dst, co
     constexpr size_t W = 64 / sizeof(T);
     if (count == 0 || m == 0 || n == 0) return 0;
     size_t m_tiles = (m + 2 * W - 1) / (2 * W), n_tiles = (n + 2 * W - 1) / (2 * W);
-    // Two A bands for one M-tile, rounded up to whole transpose blocks.
-    T *a_scr = apack_scratch<T>(ep_cmul(ep_cmul((k + W - 1) & ~(W - 1), 2 * W), sizeof(T)));
+    // Two A bands for one M-tile.
+    T *a_scr = apack_scratch<T>(ep_cmul(ep_cmul(k, 2 * W), sizeof(T)));
     if (!a_scr) return -1;
     return na_run(dst, count * m, n, (long)n, 1, ep, [&](const Ep *kep) {
-        uint32_t n_nodes = kep ? kep->n_nodes : 0;
-        run_batched(count, dst, lhs, rhs, a_scr, m, n, k, m_tiles, n_tiles,
-                    n_nodes ? kep->nodes : NULL, n_nodes);
+        const FloatEpi<T> e(kep ? kep->nodes : NULL, kep ? kep->n_nodes : 0);
+        auto run = [&](auto cfg) {
+            run_batched<decltype(cfg)>(count, dst, lhs, rhs, a_scr, m, n, k, m_tiles, n_tiles, e);
+        };
+        if (e.pure)
+            run(QuadCfg<QuadC::Rows, false, QuadOp::Plain>{});
+        else
+            run(QuadCfg<QuadC::Rows, false, QuadOp::Graph>{});
         return 0;
     });
 }

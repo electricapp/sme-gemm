@@ -73,14 +73,30 @@ SME_INLINE void store_vec(svbool_t p32, svbool_t pst, typename E::T *ptr, svfloa
     svst1(pst, ptr, E::narrow(p32, lo, hi));
 }
 
+// Cell-by-cell store for a strided C.
+template <class E, int X>
+SME_RARE_STORE void widen_store_strided(typename E::T *cell, long dst_cs, long dst_rs, size_t mr,
+                                        size_t nc,
+                                        const Combine<float> &comb) __arm_streaming __arm_in("za") {
+    float scratch[32 * 32];
+    quad_to_scratch<X>(scratch);
+    float alpha = comb.alpha(), beta = comb.beta();
+    for (size_t r = 0; r < mr; r++)
+        for (size_t c = 0; c < nc; c++) {
+            float ab = scratch[r * 32 + c] * beta;
+            typename E::T *p = cell + (long)r * dst_rs + (long)c * dst_cs;
+            *p = (typename E::T)(comb.reads ? alpha * (float)*p + ab : ab);
+        }
+}
+
 // Store the live mr x nc corner of super-tile (m0, n0): C = alpha*C + beta*acc,
 // by C's layout. X = 1 stores the second super-tile of a pair (tiles t ^ 1).
 template <class E, int X>
 SME_INLINE void widen_store(typename E::T *dst, long dst_cs, long dst_rs, size_t m0, size_t n0,
-                            size_t mr, size_t nc, float alpha, float beta, int read_dst,
-                            svfloat32_t va, svfloat32_t vb) __arm_streaming __arm_in("za") {
-    using T = typename E::T;
+                            size_t mr, size_t nc, const Combine<float> &comb, svfloat32_t va,
+                            svfloat32_t vb) __arm_streaming __arm_in("za") {
     svbool_t p32 = svptrue_b32();
+    int read_dst = comb.reads;
     if (dst_rs == 1) {
         // Col-major C: read ZA vertically so a column's 32 M-values land
         // contiguous.
@@ -103,16 +119,8 @@ SME_INLINE void widen_store(typename E::T *dst, long dst_cs, long dst_rs, size_t
                              svmul_x(p32, za_row<zh, float>(s), vb), read_dst, va);
             });
     } else {
-        // Fully general strides: through a scratch, scalar combine. Rare;
-        // correctness over speed.
-        float scratch[32 * 32];
-        quad_to_scratch<X>(scratch);
-        for (size_t r = 0; r < mr; r++)
-            for (size_t c = 0; c < nc; c++) {
-                float ab = scratch[r * 32 + c] * beta;
-                T *cell = dst + (long)(m0 + r) * dst_rs + (long)(n0 + c) * dst_cs;
-                *cell = (T)(read_dst ? alpha * (float)*cell + ab : ab);
-            }
+        widen_store_strided<E, X>(dst + (long)m0 * dst_rs + (long)n0 * dst_cs, dst_cs, dst_rs, mr,
+                                  nc, comb);
     }
 }
 
@@ -124,11 +132,10 @@ template <class E>
 __arm_locally_streaming __arm_new("za") static void streaming_tiles(
     typename E::T *dst, long dst_cs, long dst_rs, const typename E::T *a_pack,
     const typename E::T *b_pack, size_t m, size_t n, size_t mt_lo, size_t mt_hi, size_t nt_lo,
-    size_t nt_hi, size_t kp, float alpha, float beta, int read_dst) {
+    size_t nt_hi, size_t kp, const Combine<float> &comb) {
     using T = typename E::T;
     using A = Mopa<T, float>;
-    const svfloat32_t va = svdup_n_f32(alpha);
-    const svfloat32_t vb = svdup_n_f32(beta);
+    const svfloat32_t va = comb.va(), vb = comb.vb();
     size_t per_tile = ep_cmul(kp, 32);
 
     // Cache blocking (BLIS jc->ic): B-block + A-block resident in L2. nc_blk /
@@ -154,8 +161,7 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
                     size_t n0 = nt * 32, nc = n - n0 < 32 ? n - n0 : 32;
                     svzero_za();
                     quad_accumulate<A, KSteps<2>>(kp, a_lo, a_hi, b_lo, b_hi, mr > 16, nc > 16);
-                    widen_store<E, 0>(dst, dst_cs, dst_rs, m0, n0, mr, nc, alpha, beta, read_dst,
-                                      va, vb);
+                    widen_store<E, 0>(dst, dst_cs, dst_rs, m0, n0, mr, nc, comb, va, vb);
                 }
             }
         }
@@ -168,11 +174,10 @@ template <class E>
 __arm_locally_streaming __arm_new("za") static void paired_tiles(
     typename E::T *dst, long dst_cs, long dst_rs, const typename E::T *a_pack,
     const typename E::T *b_pack, size_t m, size_t n, size_t mt_lo, size_t mt_hi, size_t kp,
-    float alpha, float beta, int read_dst) {
+    const Combine<float> &comb) {
     using T = typename E::T;
     using A = Mopa<T, float>;
-    const svfloat32_t va = svdup_n_f32(alpha);
-    const svfloat32_t vb = svdup_n_f32(beta);
+    const svfloat32_t va = comb.va(), vb = comb.vb();
     size_t per_tile = ep_cmul(kp, 32);
     for (size_t mt = mt_lo; mt < mt_hi; mt += 2) {
         const T *a = a_pack + 2 * mt * per_tile;
@@ -182,12 +187,12 @@ __arm_locally_streaming __arm_new("za") static void paired_tiles(
             size_t m1 = m0 + 32, mr1 = m - m1 < 32 ? m - m1 : 32;
             pair_accumulate<A, KSteps<2>>(kp, a, a + per_tile, a + 2 * per_tile, a + 3 * per_tile,
                                           b_pack, mr1 > 16);
-            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, alpha, beta, read_dst, va, vb);
-            widen_store<E, 1>(dst, dst_cs, dst_rs, m1, 0, mr1, n, alpha, beta, read_dst, va, vb);
+            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, comb, va, vb);
+            widen_store<E, 1>(dst, dst_cs, dst_rs, m1, 0, mr1, n, comb, va, vb);
         } else {
             quad_accumulate<A, KSteps<2>>(kp, a, a + per_tile, b_pack, b_pack + per_tile, mr0 > 16,
                                           false);
-            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, alpha, beta, read_dst, va, vb);
+            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, comb, va, vb);
         }
     }
 }
@@ -196,29 +201,12 @@ template <class E>
 static inline void run_streaming(typename E::T *dst, long dst_cs, long dst_rs,
                                  const typename E::T *a_pack, const typename E::T *b_pack, size_t m,
                                  size_t n, size_t mt_lo, size_t mt_hi, size_t nt_lo, size_t nt_hi,
-                                 size_t kp, float alpha, float beta, int read_dst) {
+                                 size_t kp, const Combine<float> &comb) {
     if (n <= 16)
-        paired_tiles<E>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, mt_lo, mt_hi, kp, alpha, beta,
-                        read_dst);
+        paired_tiles<E>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, mt_lo, mt_hi, kp, comb);
     else
         streaming_tiles<E>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, mt_lo, mt_hi, nt_lo, nt_hi,
-                           kp, alpha, beta, read_dst);
-}
-
-// Per-thread reusable A-pack scratch (no per-call malloc/free on the serial
-// small/medium path). Grows monotonically, lives for the thread's lifetime.
-static thread_local void *g_apack = NULL;
-static thread_local size_t g_apack_cap = 0;
-static void *apack_scratch(size_t bytes) {
-    if (bytes == 0)
-        bytes = 1; // k==0: return a real (tiny) buffer, not a
-                   // history-dependent NULL on fresh threads
-    if (g_apack_cap < bytes) {
-        free(g_apack);
-        g_apack = malloc(bytes);
-        g_apack_cap = g_apack ? bytes : 0;
-    }
-    return g_apack;
+                           kp, comb);
 }
 
 // M-tile mt against row-major B read in place (`b` is B's column 0, row stride
@@ -233,13 +221,13 @@ template <class E>
 __arm_locally_streaming __arm_new("za") static size_t
     run_direct(typename E::T *dst, long dst_rs, const typename E::T *a_pack, const typename E::T *b,
                long b_rs, size_t m, size_t n, size_t k, size_t mt, size_t st, size_t nst,
-               typename E::T *buf, int keep, float alpha, float beta, int read_dst) {
+               typename E::T *buf, int keep, const Combine<float> &comb) {
     using T = typename E::T;
     using A = Mopa<T, float>;
     svbool_t p16 = svptrue_b16(), p32 = svptrue_b32();
     const Vec<T> z16 = Sve<T>::zero();
-    const svfloat32_t va = svdup_n_f32(alpha);
-    const svfloat32_t vb = svdup_n_f32(beta);
+    const svfloat32_t va = comb.va(), vb = comb.vb();
+    int read_dst = comb.reads;
     size_t kp = (k + 1) / 2, per_tile = ep_cmul(kp, 32);
     const T *a_lo = a_pack + 2 * mt * per_tile, *a_hi = a_lo + per_tile;
     size_t m0 = mt * 32, mr = m - m0 < 32 ? m - m0 : 32;
@@ -302,26 +290,26 @@ __arm_locally_streaming __arm_new("za") static size_t
 // first units pack A by M-chunk.
 template <class E>
 static int run_cols(typename E::T *dst, long dst_cs, long dst_rs, const typename E::T *a,
-                    long lhs_rs, long lhs_cs, size_t m, size_t n, size_t k, float alpha, float beta,
-                    int read_dst, const typename E::T *b, long rhs_rs, long rhs_cs) {
+                    long lhs_rs, long lhs_cs, size_t m, size_t n, size_t k, Combine<float> comb,
+                    const typename E::T *b, long rhs_rs, long rhs_cs, bool spread) {
     using T = typename E::T;
     size_t kp = (k + 1) / 2, per_tile = ep_cmul(kp, 32);
     size_t m_tiles = (m + 31) / 32, n_tiles = (n + 31) / 32;
     size_t NC = 2; // super-tiles per item
     size_t M_CHUNK = 2, n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
     size_t n_items = (n_tiles + NC - 1) / NC, n_units = n_chunks + n_items;
-    size_t W = n_units < 12 ? n_units : 12;
+    size_t W = col_workers(spread, n_units);
     size_t panel = ep_cmul(2 * NC, per_tile);
     std::atomic<size_t> *ctr;
     T *pool = (T *)ring_pool(2 + n_chunks, ep_cmul(ep_cmul(W, panel), sizeof(T)), &ctr);
-    T *a_pack = (T *)apack_scratch(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(T)));
+    T *a_pack = apack_scratch<T>(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(T)));
     if (!pool || !a_pack) return -1;
     std::atomic<size_t> *cur = ctr, *a_cnt = ctr + 1, *a_done = ctr + 2;
     // Row-major B and C: multiply straight from B's rows. Never more than ~6%
     // behind the pack below and up to 3x ahead at small m (16x4096x4096: 1.52
     // against 0.52 TF/s), so it is not gated on stride the way f16f16's is.
     int direct = rhs_cs == 1 && dst_cs == 1 && rhs_rs > 0;
-    dispatch_apply(W, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t w) {
+    run_workers(W, ^(size_t w) {
       T *bt = pool + w * panel;
       for (size_t i; (i = cur->fetch_add(1, std::memory_order_relaxed)) < n_units;) {
           if (i < n_chunks) {
@@ -339,10 +327,10 @@ static int run_cols(typename E::T *dst, long dst_cs, long dst_rs, const typename
               while (!a_done[0].load(std::memory_order_acquire))
                   __builtin_arm_yield();
               size_t done = run_direct<E>(dst, dst_rs, a_pack, b, rhs_rs, m, n, k, 0, t0, t1 - t0,
-                                          bt, m_tiles > 1, alpha, beta, read_dst);
+                                          bt, m_tiles > 1, comb);
               if (done < t1 - t0)
                   run_streaming<E>(dst, 1, dst_rs, a_pack, bt + 2 * per_tile, m, n, 0, 1, t0 + 1,
-                                   t1, kp, alpha, beta, read_dst);
+                                   t1, kp, comb);
               mt_lo = 1;
           } else {
               pack_bands<Mopa<T, float>>(bt, b, rhs_cs, rhs_rs, n, k, 2 * t0, 2 * t1);
@@ -357,8 +345,7 @@ static int run_cols(typename E::T *dst, long dst_cs, long dst_rs, const typename
               if (!all)
                   while (!a_done[ci].load(std::memory_order_acquire))
                       __builtin_arm_yield();
-              run_streaming<E>(dst, dst_cs, dst_rs, a_pack, bt, m, n, mt0, mt1, t0, t1, kp, alpha,
-                               beta, read_dst);
+              run_streaming<E>(dst, dst_cs, dst_rs, a_pack, bt, m, n, mt0, mt1, t0, t1, kp, comb);
           }
       }
     });
@@ -369,8 +356,8 @@ static int run_cols(typename E::T *dst, long dst_cs, long dst_rs, const typename
 // every M-chunk, as gemm_f32.cc's run_panels.
 template <class E>
 static int run_panels(typename E::T *dst, long dst_cs, long dst_rs, const typename E::T *a,
-                      long lhs_rs, long lhs_cs, size_t m, size_t n, size_t k, float alpha,
-                      float beta, int read_dst, const typename E::T *b, long rhs_rs, long rhs_cs) {
+                      long lhs_rs, long lhs_cs, size_t m, size_t n, size_t k, Combine<float> comb,
+                      const typename E::T *b, long rhs_rs, long rhs_cs) {
     using T = typename E::T;
     size_t kp = (k + 1) / 2, per_tile = ep_cmul(kp, 32), tile = 2 * per_tile;
     size_t m_tiles = (m + 31) / 32, n_tiles = (n + 31) / 32;
@@ -393,13 +380,13 @@ static int run_panels(typename E::T *dst, long dst_cs, long dst_rs, const typena
     std::atomic<size_t> *ctr;
     T *pool = (T *)ring_pool(2 * n_blocks + 2 + n_chunks,
                              ep_cmul(ep_cmul(n_slots, slot_elems), sizeof(T)), &ctr);
-    T *a_pack = (T *)apack_scratch(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(T)));
+    T *a_pack = apack_scratch<T>(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(T)));
     if (!pool || !a_pack) return -1;
     std::atomic<size_t> *a_done = ctr + 2 * n_blocks + 2;
     if (n_chunks <= 1) pack_bands<Mopa<T, float>>(a_pack, a, lhs_rs, lhs_cs, m, k, 0, 2 * m_tiles);
 
     ring_run(
-        n_blocks, n_d, n_chunks * n_sub, ctr,
+        RING_WORKERS, n_blocks, n_d, n_chunks * n_sub, ctr,
         ^(size_t sd, size_t j) {
           size_t lo = sd * nc_blk, hi = lo + nc_blk < n_tiles ? lo + nc_blk : n_tiles;
           size_t t0 = lo + j * dt, t1 = t0 + dt < hi ? t0 + dt : hi;
@@ -424,7 +411,7 @@ static int run_panels(typename E::T *dst, long dst_cs, long dst_rs, const typena
           if (n0 < n1)
               run_streaming<E>(dst, dst_cs, dst_rs, a_pack,
                                pool + (sg % RING_SLOTS) * slot_elems + (n0 - lo) * tile, m, n, mt0,
-                               mt1, n0, n1, kp, alpha, beta, read_dst);
+                               mt1, n0, n1, kp, comb);
         });
     return 0;
 }
@@ -435,34 +422,15 @@ static int run(size_t m, size_t n, size_t k, uint16_t *dst_bits, long dst_cs, lo
                long rhs_cs, long rhs_rs, uint16_t alpha_bits, uint16_t beta_bits) {
     using T = typename E::T;
     if (m == 0 || n == 0) return 0;
-    float alpha = read_dst ? from_bits<E>(alpha_bits) : 0.0f;
-    float beta = from_bits<E>(beta_bits);
+    const Combine<float> comb(read_dst ? from_bits<E>(alpha_bits) : 0.0f, from_bits<E>(beta_bits),
+                              read_dst);
     T *dst = (T *)dst_bits;
     const T *a = (const T *)lhs, *b = (const T *)rhs;
-    // Build B inside the parallel GEMM rather than packing it all first: per-worker
-    // columns while A is cache-sized, the shared panel ring past that.
-    if (ep_flops(m, n, k) >= (1u << 21)) {
-        if (use_cols(m, n, ep_cmul(ep_cmul(m, k), sizeof(T))))
-            return run_cols<E>(dst, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta,
-                               read_dst, b, rhs_rs, rhs_cs);
-        return run_panels<E>(dst, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst,
-                             b, rhs_rs, rhs_cs);
-    }
-    // Small: both operands packed whole, one streaming pass on this thread.
-    size_t kp = (k + 1) / 2, per_tile = ep_cmul(kp, 32);
-    size_t m_tiles = (m + 31) / 32, n_tiles = (n + 31) / 32;
-    T *b_pack = (T *)malloc(ep_cmul(ep_cmul(2 * n_tiles, per_tile), sizeof(T)));
-    T *a_pack = (T *)apack_scratch(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(T)));
-    if (!b_pack || !a_pack) {
-        free(b_pack);
-        return -1;
-    }
-    pack_bands<Mopa<T, float>>(b_pack, b, rhs_cs, rhs_rs, n, k, 0, 2 * n_tiles);
-    pack_bands<Mopa<T, float>>(a_pack, a, lhs_rs, lhs_cs, m, k, 0, 2 * m_tiles);
-    run_streaming<E>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, 0, m_tiles, 0, n_tiles, kp, alpha,
-                     beta, read_dst);
-    free(b_pack);
-    return 0;
+    bool spread = gemm_spreads<Mopa<T, float>>(m, n, k);
+    if (!spread || use_cols(m, n, ep_cmul(ep_cmul(m, k), sizeof(T))))
+        return run_cols<E>(dst, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, comb, b, rhs_rs, rhs_cs,
+                           spread);
+    return run_panels<E>(dst, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, comb, b, rhs_rs, rhs_cs);
 }
 
 int gemm_sme_f16f32_run(size_t m, size_t n, size_t k, uint16_t *dst, long dst_cs, long dst_rs,

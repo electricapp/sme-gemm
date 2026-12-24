@@ -272,7 +272,6 @@ fn opgraph_f64_addcol_only() {
 // set, applied after the GEMM, validated against an independent reference.
 #[test]
 fn epilogue_map_f16() {
-    // 64x64x64 = 262144 flops, clears the SME threshold (1<<18).
     let (m, n, k) = (64usize, 64usize, 64usize);
     let mut s = 0xfeed_face_dead_beef;
     let a = fill(&mut s, m * k);

@@ -166,10 +166,7 @@ static void glu_row(__fp16 *out, const __fp16 *in, size_t n, uint32_t act) {
 
 // out (m x n) = act(gate) * up over m rows of interleaved gate/up (m x 2n).
 void neon_glu_f16(__fp16 *out, const __fp16 *in, size_t m, size_t n, uint32_t act) {
-    size_t cells = m * n;
-    size_t chunks = cells < NA_PAR_MIN ? 1 : cells / (NA_PAR_MIN / 2);
-    if (chunks > m) chunks = m;
-    if (chunks > NA_MAX_CHUNKS) chunks = NA_MAX_CHUNKS;
+    size_t chunks = na_chunks(m * n, m);
     if (chunks <= 1) {
         for (size_t i = 0; i < m; i++) glu_row(out + i * n, in + i * 2 * n, n, act);
         return;

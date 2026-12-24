@@ -250,10 +250,14 @@ template <class T> static inline void na_rows(T *c, size_t m, size_t n, long rs,
     }
 }
 
-// Below this many outputs one thread does the pass (~16 us); above it row
-// chunks spread over the cores.
-#define NA_PAR_MIN (1u << 16)
-#define NA_MAX_CHUNKS 32
+// Row chunks for an m-row pass over `cells` outputs (~0.4 ns each): one thread up to
+// ~13 us of work, then at least three.
+static inline size_t na_chunks(size_t cells, size_t m) {
+    if (cells < (1u << 15)) return 1;
+    size_t chunks = cells >> 15;
+    chunks = chunks < 3 ? 3 : chunks > 32 ? 32 : chunks;
+    return chunks < m ? chunks : m;
+}
 
 // act over a whole output: unit column stride walks rows, unit row stride
 // walks columns (an elementwise pass does not care which), in parallel row
@@ -264,10 +268,7 @@ static inline void na_post(T *c, size_t m, size_t n, long rs, long cs, uint32_t 
         size_t t = m;
         m = n, n = t, rs = cs;
     }
-    size_t cells = m * n;
-    size_t chunks = cells < NA_PAR_MIN ? 1 : cells / (NA_PAR_MIN / 2);
-    if (chunks > m) chunks = m;
-    if (chunks > NA_MAX_CHUNKS) chunks = NA_MAX_CHUNKS;
+    size_t chunks = na_chunks(m * n * (sizeof(T) == 8 ? 3 : 1), m); // f64 costs 3x
     if (chunks <= 1) {
         na_rows(c, m, n, rs, act);
         return;

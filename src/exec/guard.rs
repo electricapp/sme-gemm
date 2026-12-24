@@ -6,20 +6,15 @@ use super::{PackedEpilogue, is_tensor_op};
 use crate::epilogue::{Dequant, EpOp, Epilogue};
 use crate::probe::has_sme;
 
-/// Below this many flops the streaming-mode setup does not amortize; use the
-/// scalar path.
-pub(super) const SME_MIN_FLOPS: u128 = 1 << 18;
-
-/// The floor that applies once the output is wide enough to fill a useful share
-/// of a ZA tile ([`SME_MIN_TILED_MN`]). The scalar reference runs at roughly
-/// 1 GFLOP/s, two to three orders below the kernel, so it stops being the better
-/// choice far below [`SME_MIN_FLOPS`].
-pub(super) const SME_MIN_TILED_FLOPS: u128 = 1 << 12;
-
-/// MOPA accumulates into a 32x32 ZA tile whatever the output shape, so a 1x1
-/// product still pays for 1024 lanes. That padding is what makes SME lose on
-/// vector-shaped work; eight elements of output is where it stops dominating.
-pub(super) const SME_MIN_TILED_MN: u128 = 8;
+/// The `m*n*k` from which the kernel beats the scalar reference, by output cells:
+/// a call costs ~0.5 us with the SME unit idle, and near-dot products waste its lanes.
+const fn sme_min_flops(mn: u128) -> u128 {
+    match mn {
+        0..4 => 1 << 18,
+        4..8 => 1 << 12,
+        _ => 1 << 10,
+    }
+}
 
 #[inline]
 pub(crate) fn sme_worth_it(m: usize, n: usize, k: usize) -> bool {
@@ -28,14 +23,7 @@ pub(crate) fn sme_worth_it(m: usize, n: usize, k: usize) -> bool {
     // value (or panicking under overflow-checks).
     let mn = (m as u128).saturating_mul(n as u128);
     let mnk = mn.saturating_mul(k as u128);
-    // Strictly a lower floor: everything that cleared SME_MIN_FLOPS still does,
-    // so no shape that reaches the kernel today gets diverted to the reference.
-    let floor = if mn >= SME_MIN_TILED_MN {
-        SME_MIN_TILED_FLOPS
-    } else {
-        SME_MIN_FLOPS
-    };
-    has_sme() && k >= 2 && mnk >= floor
+    has_sme() && k >= 2 && mnk >= sme_min_flops(mn)
 }
 
 /// Assert that a strided `d0 x d1` view (row stride `rs`, col stride `cs`, in

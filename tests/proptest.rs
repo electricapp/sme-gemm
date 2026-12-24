@@ -31,11 +31,7 @@ use sme_gemm::{
 const CASES: u32 = if cfg!(miri) { 2 } else { 96 };
 
 // A dimension strategy biased toward small values (fast) but injecting a few
-// larger / non-multiple-of-32 "tail" values (65, 97, 129, 257, 33). When three
-// of these are drawn together the product clears the SME_MIN_FLOPS threshold
-// (m*n*k >= 2^18) AND leaves M/N/K tails, so the real SME kernels and their
-// tail-predicate handling get exercised; most draws stay below the threshold and
-// fuzz the small-shape paths.
+// larger / non-multiple-of-32 "tail" values (65, 97, 129, 257, 33).
 #[cfg(not(miri))]
 fn tail_dim() -> impl Strategy<Value = usize> {
     prop_oneof![

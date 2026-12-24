@@ -73,6 +73,33 @@ template <size_t B> SME_INLINE svbool_t whilelt(uint64_t i, uint64_t n) __arm_st
         return svwhilelt_b64(i, n);
 }
 
+// C = alpha*C + beta*acc, settled on the core: in streaming mode an FP compare or a
+// load of a fresh scalar stalls for tens of ns. Volatile keeps the loads from being
+// hoisted out of the branches that need them.
+template <class S> class Combine {
+    S alpha_ = 0, beta_ = 1;
+
+  public:
+    bool reads = false;  // C contributes alpha*C
+    bool scales = false; // beta is not 1
+
+    Combine() = default;
+    Combine(S alpha, S beta, int read_dst)
+        : alpha_(alpha), beta_(beta), reads(read_dst != 0), scales(beta != (S)1) {}
+
+    SME_INLINE bool plain() const __arm_streaming_compatible { return !reads && !scales; }
+
+    SME_INLINE S alpha() const __arm_streaming_compatible { return *(const volatile S *)&alpha_; }
+    SME_INLINE S beta() const __arm_streaming_compatible { return *(const volatile S *)&beta_; }
+
+    template <class T = S> SME_INLINE Vec<T> va() const __arm_streaming {
+        return reads ? Sve<T>::dup((T)alpha()) : Sve<T>::zero();
+    }
+    template <class T = S> SME_INLINE Vec<T> vb() const __arm_streaming {
+        return scales ? Sve<T>::dup((T)beta()) : Sve<T>::dup((T)1.0f);
+    }
+};
+
 // One MOPA dtype: packed element T accumulating into Acc. At the 512-bit
 // streaming vector length a vector holds kRow packed elements, a ZA tile is
 // kTile x kTile accumulators, and one MOPA folds kGroup K values into each
@@ -361,7 +388,7 @@ SME_INLINE void pair_accumulate_rowb(size_t kd, const T *a0l, const T *a0h, cons
 // L2 blocking (BLIS jc -> ic) in super-tiles: how many fit in `bytes` of A-block
 // plus B-block, when a super-tile is two packed bands of 64 bytes per depth group.
 // A band-sized unit would double the working set. Never below 2.
-static inline size_t quad_budget(size_t kd, size_t bytes) {
+SME_INLINE size_t quad_budget(size_t kd, size_t bytes) __arm_streaming_compatible {
     size_t tile;
     if (__builtin_mul_overflow(kd, (size_t)128, &tile)) tile = SIZE_MAX;
     size_t b = bytes / (tile ? tile : 1);
@@ -371,7 +398,7 @@ static inline size_t quad_budget(size_t kd, size_t bytes) {
 // The N-block width for a budget: half of it, rounded down to an even split of
 // n_tiles. The budget is a ceiling, not a target, and a ragged last block (64
 // tiles at width 48 -> 48+16) amortizes the A-block re-read over too little N.
-static inline size_t quad_nc_blk(size_t budget, size_t n_tiles) {
+SME_INLINE size_t quad_nc_blk(size_t budget, size_t n_tiles) __arm_streaming_compatible {
     size_t nc = budget / 2;
     if (nc < 1) nc = 1;
     if (nc >= n_tiles) return n_tiles;
@@ -413,6 +440,19 @@ SME_INLINE void quad_to_scratch(Acc *scratch) __arm_streaming __arm_in("za") {
     }
 }
 
+// Out of line, so its scratch and address setup stay out of the kernels' prologues.
+#define SME_RARE_STORE __attribute__((noinline)) static
+template <int X, class Acc>
+SME_RARE_STORE void quad_store_strided(Acc *cell, long dst_cs, long dst_rs, size_t mr,
+                                       size_t nc) __arm_streaming __arm_in("za") {
+    constexpr size_t W = 64 / sizeof(Acc);
+    Acc scratch[4 * W * W];
+    quad_to_scratch<X>(scratch);
+    for (size_t r = 0; r < mr; r++)
+        for (size_t c = 0; c < nc; c++)
+            cell[(long)r * dst_rs + (long)c * dst_cs] = scratch[r * 2 * W + c];
+}
+
 // The raw store of a super-tile's live mr x nc corner at (m0, n0): straight from
 // ZA to C in column slices for col-major C and row slices for row-major C, or
 // through a scratch for any other strides. RowMajor skips the layout test. The
@@ -445,11 +485,7 @@ SME_INLINE void quad_store_raw(Acc *dst, long dst_cs, long dst_rs, size_t m0, si
                 za_st_row<zh>(s, phi, row + hw);
             });
     } else {
-        Acc scratch[4 * W * W];
-        quad_to_scratch<X>(scratch);
-        for (size_t r = 0; r < mr; r++)
-            for (size_t c = 0; c < nc; c++)
-                dst[(long)(m0 + r) * dst_rs + (long)(n0 + c) * dst_cs] = scratch[r * 2 * W + c];
+        quad_store_strided<X>(dst + (long)m0 * dst_rs + (long)n0 * dst_cs, dst_cs, dst_rs, mr, nc);
     }
 }
 
@@ -467,21 +503,34 @@ SME_INLINE void sme_touch(const void *p, size_t bytes) __arm_streaming {
             : "z0", "z1", "z2", "z3", "p8", "cc", "memory");
 }
 
-// Per-thread reusable A-pack scratch (no per-call malloc/free on the serial
-// small/medium paths), one per element type per TU. Grows monotonically, lives
-// for the thread's lifetime.
-template <class T> static T *apack_scratch(size_t bytes) {
+// Whether to go multi-core. Work is in MACs, plus the traffic at its cost in them:
+// ~96 per cell of C, ~16 per element of A and B. One thread already drives most of
+// its cluster's SME unit, so the bar is high, and flat to ~10% for 2x either way.
+template <class A> static inline bool gemm_spreads(size_t m, size_t n, size_t k) {
+    constexpr size_t kMacs = A::kTile * A::kTile * A::kGroup;
+    constexpr double kWork = kMacs >= 1024 ? 96e6 : kMacs >= 256 ? 48e6 : 24e6;
+    double M = (double)m, N = (double)n, K = (double)k;
+    return M * N * (K + 96) + 16 * (M + N) * K >= kWork;
+}
+
+// Per-thread pack buffers, one per element type and operand per TU. They only grow,
+// and only their own thread resizes them.
+template <class T, char Operand> static T *pack_scratch(size_t bytes) {
     static thread_local T *buf = NULL;
     static thread_local size_t cap = 0;
-    if (bytes == 0)
-        bytes = 1; // k==0: return a real (tiny) buffer, not a
-                   // history-dependent NULL that looks like OOM
+    if (bytes == 0) bytes = 1; // k == 0 is not OOM
     if (cap < bytes) {
         free(buf);
         buf = (T *)malloc(bytes);
         cap = buf ? bytes : 0;
     }
     return buf;
+}
+template <class T> static T *apack_scratch(size_t bytes) {
+    return pack_scratch<T, 'A'>(bytes);
+}
+template <class T> static T *bpack_scratch(size_t bytes) {
+    return pack_scratch<T, 'B'>(bytes);
 }
 
 #endif // SME_GEMM_SME_TILE_H

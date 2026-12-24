@@ -120,8 +120,10 @@ static inline uint64_t ep_flops(size_t m, size_t n, size_t k) {
 // Rust wrapper falls back) -- no extra branch needed. Defense in depth: a
 // Rust-validated call cannot reach an overflowing product (the operand slices
 // bound m*k / k*n below isize::MAX), but a direct C-FFI caller that bypasses
-// validation could. Nest for products of more than two factors.
-static inline size_t ep_cmul(size_t a, size_t b) {
+// validation could. Nest for products of more than two factors. Always inline: a
+// plain call from a kernel would switch modes.
+__attribute__((always_inline)) static inline size_t
+ep_cmul(size_t a, size_t b) __arm_streaming_compatible {
     size_t r;
     return __builtin_mul_overflow(a, b, &r) ? SIZE_MAX : r;
 }

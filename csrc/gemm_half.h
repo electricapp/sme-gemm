@@ -58,11 +58,71 @@ template <class T> static inline float half_from_bits(uint16_t b) {
     return (float)h;
 }
 
+// A lone bias, which streaming_tiles folds into ZA.
+static inline bool half_folds_bias(const Combine<float> &c, const ep_desc16 *ep) {
+    return ep && ep->n_nodes == 1 && c.plain() && ep->nodes[0].op == EP_OP_ADD_COL;
+}
+
+// What one call's store does, decided once on the core.
+template <class T> struct HalfEpi : Combine<float> {
+    const T *bias = NULL;       // folded bias
+    const EpNode *nodes = NULL; // graph left after the fold
+    uint32_t n_nodes = 0;
+    EpColGraph::Maybe col = {}; // set if the column store can run it
+    bool pure = true;           // C = acc
+
+    HalfEpi(const Combine<float> &c, const ep_desc16 *ep, bool fold) : Combine<float>(c) {
+        if (!ep || ep->n_nodes == 0) {
+            pure = plain();
+        } else if (fold && half_folds_bias(c, ep)) {
+            bias = (const T *)ep->nodes[0].ptr;
+        } else {
+            nodes = ep->nodes;
+            n_nodes = ep->n_nodes;
+            col = EpColGraph::of(nodes, n_nodes);
+            pure = false;
+        }
+    }
+};
+
+// The store a kernel is compiled for, as gemm_float.h's QuadOp.
+enum class HalfOp { Plain, Graph, Scaled };
+
+template <class T, class F> static inline void half_dispatch(const HalfEpi<T> &e, F &&f) {
+    if (e.pure)
+        f.template operator()<HalfOp::Plain>();
+    else if (e.n_nodes && e.scales)
+        f.template operator()<HalfOp::Scaled>();
+    else
+        f.template operator()<HalfOp::Graph>();
+}
+
 // The epilogue stores. Every SVE value reaches them as a parameter -- the
 // kernel's hoisted p16 and zero included -- so after inlining they are the
 // kernel's own registers; a fresh ptrue or a captured reference gets spilled
 // and reloaded around the out-of-line calls instead (see streaming_tiles).
 // Scale applies beta first; kernels instantiate without it for beta 1.
+
+// Cell-by-cell store: strided C, or a col-major graph with a TENSOR operand.
+template <class T>
+SME_RARE_STORE void store_scalar(T *cell, long dst_cs, long dst_rs, size_t t, size_t m0, size_t n0,
+                                 size_t mrows, size_t ncols,
+                                 const HalfEpi<T> &e) __arm_streaming __arm_in("za") {
+    svbool_t p16 = svptrue_b16();
+    const Vec<T> z16 = Sve<T>::zero();
+    T scratch[32 * 32];
+    for (uint32_t r = 0; r < 32; r++)
+        svst1(p16, scratch + (size_t)r * 32,
+              t == 0 ? svread_hor_za16_m(z16, p16, 0, r) : svread_hor_za16_m(z16, p16, 1, r));
+    float alpha = e.alpha(), beta = e.beta();
+    for (size_t r = 0; r < mrows; r++)
+        for (size_t c = 0; c < ncols; c++) {
+            float ab = (float)scratch[r * 32 + c] * beta;
+            if (e.n_nodes) ab = ep_scalar<T>(e.nodes, e.n_nodes, ab, m0 + r, n0 + c);
+            T *p = cell + (long)r * dst_rs + (long)c * dst_cs;
+            *p = (T)(e.reads ? alpha * (float)*p + ab : ab);
+        }
+}
 
 // Node-major store of `ncols` columns of ZA tile Z to col-major C (dst is the
 // tile's first column; epilogue_tile.h).
@@ -123,32 +183,25 @@ __attribute__((noinline)) static void bias_init_za(svbool_t p16, const T *bias, 
     A::template mopa<1>(p16, pb1, v_ones, svld1(pb1, (bn1 < n) ? bias + bn1 : bias));
 }
 
-// Narrow-N (n_tiles == 1, n <= 32) row-major fast path. The dual-tile lockstep in
-// streaming_tiles pairs N-tiles (za0 = nt, za1 = nt+1); when there is only ONE
-// N-tile, za1 accumulates the zeroed pad tile -- ~half the MOPAs are wasted (n=32
-// measured ~2x slow per flop vs n=64). Here both ZA tiles stay productive by
-// pairing two M-tiles against the single B-tile: za0 = A[mt] @ B, za1 = A[mt+1] @ B.
-// Row-major only (the small-m output layout); col-major / strided n_tiles==1
-// stays on the general path. Bias is NOT folded (applied as a normal node at the
-// store), so the store reuses streaming_tiles's pure / node-major row-major
-// primitives verbatim -- no new store codegen. `b_pack` points at tile `nt`
-// itself.
-template <class T, bool Scale>
-__arm_locally_streaming __arm_new("za") static void narrow_tiles(
-    T *dst, long dst_cs, long dst_rs, const T *a_pack, const T *b_pack, size_t m, size_t n,
-    size_t k, size_t mt_lo, size_t mt_hi, size_t nt, float alpha, float beta, int read_dst,
-    const ep_desc16 *ep) {
+// One N-tile `nt`, row-major C: za0 and za1 take two M-tiles against it. `b_pack`
+// points at that tile. A lone bias is applied at the store, not folded.
+template <class T, HalfOp Op>
+__arm_locally_streaming __arm_new("za") static void narrow_tiles(T *dst, long dst_cs, long dst_rs,
+                                                                 const T *a_pack, const T *b_pack,
+                                                                 size_t m, size_t n, size_t k,
+                                                                 size_t mt_lo, size_t mt_hi,
+                                                                 size_t nt, const HalfEpi<T> &e) {
     using A = Mopa<T, T>;
     svbool_t p16 = svptrue_b16();
     svcount_t pn = svptrue_c16();
     const Vec<T> z16 = Sve<T>::zero();
-    const Vec<T> va = Sve<T>::dup((T)alpha);
-    const Vec<T> vb = Sve<T>::dup((T)beta);
+    const Vec<T> va = e.template va<T>(), vb = e.template vb<T>();
     size_t per_tile = ep_cmul(k, 32);
-    int has_ep = ep && ep->n_nodes > 0;
-    const EpNode *nodes = has_ep ? ep->nodes : NULL;
-    uint32_t n_nodes = has_ep ? ep->n_nodes : 0;
-    int pure = (beta == 1.0f && !read_dst && !has_ep);
+    const EpNode *nodes = e.nodes;
+    uint32_t n_nodes = e.n_nodes;
+    constexpr bool pure = Op == HalfOp::Plain, Scale = Op == HalfOp::Scaled;
+    bool has_ep = !pure && n_nodes > 0;
+    int read_dst = e.reads;
     // `nt` is the single N-tile this pass covers: tile 0 for the n<=32 case, or
     // the odd trailing tile when the dual-N loop has run out of pairs.
     size_t n0 = nt * 32;
@@ -220,22 +273,15 @@ __arm_locally_streaming __arm_new("za") static void narrow_tiles(
     }
 }
 
-// Whether a graph store applies beta: only with a graph and beta not 1.
-static inline bool half_scales(float beta, const ep_desc16 *ep) {
-    return ep && ep->n_nodes > 0 && beta != 1.0f;
-}
-
 template <class T>
 static inline void run_narrow_rowmajor(T *dst, long dst_cs, long dst_rs, const T *a_pack,
                                        const T *b_pack, size_t m, size_t n, size_t k, size_t mt_lo,
                                        size_t mt_hi, size_t nt, float alpha, float beta,
                                        int read_dst, const ep_desc16 *ep) {
-    if (half_scales(beta, ep))
-        narrow_tiles<T, true>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, k, mt_lo, mt_hi, nt, alpha,
-                              beta, read_dst, ep);
-    else
-        narrow_tiles<T, false>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, k, mt_lo, mt_hi, nt,
-                               alpha, beta, read_dst, ep);
+    const HalfEpi<T> e(Combine<float>(alpha, beta, read_dst), ep, false);
+    half_dispatch(e, [&]<HalfOp Op>() {
+        narrow_tiles<T, Op>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, k, mt_lo, mt_hi, nt, e);
+    });
 }
 
 // The GEMV kernels' f16/bf16 output: row-major C = nodes(alpha*C + beta*acc), one
@@ -272,75 +318,20 @@ template <class T> struct HalfRows {
     }
 };
 
-// =============================================================================
-// streaming_tiles: the SME hot loop. Computes the tile-blocked GEMM + epilogue for
-// the M-tile range [mt_lo, mt_hi) of this (cluster's) chunk.
-//
-// INVARIANTS / WHY IT IS SHAPED THIS WAY -- read before touching this function.
-//
-// STREAMING-MODE REGION. The whole body runs in SME streaming mode: the
-// `__arm_locally_streaming` attribute makes the compiler emit SMSTART on entry
-// and SMSTOP on return, and `__arm_new("za")` gives it a fresh ZA state. So the
-// SMSTART/SMSTOP boundaries are the function boundaries -- everything between is
-// streaming-SVE (SVL=512: 32 16-bit lanes per vector) with ZA live. Consequences:
-// the SVE register width is the streaming width, ZA must be zeroed/initialized
-// before use (svzero_za / bias_init_za), and libm / non-streaming code is NOT
-// callable here (hence the in-register transcendental approximations in
-// epilogue.h). The caller pays this streaming entry once per chunk; run_batched
-// reuses one region across many items for the same reason.
-//
-// ZA TILE LAYOUT. The kernel keeps TWO independent 32x32 ZA16 tiles in flight
-// per N-pair: za0 accumulates N-tile `nt`, za1 accumulates `nt+1`. They run in
-// lockstep so the two MOPAs per K-step issue back-to-back with no
-// read-after-write stall on a single tile (the K-loop is unrolled by 4 so the
-// za0->za0 RAW distance is fully hidden by the interleaved za1 work). Each MOPA
-// is a rank-1 outer product consuming one K-value; the packed panels are [K,32]
-// tile-major, so one depth step is 32 contiguous lanes.
-//
-// ZA TILE NUMBERS. The tile number in every MOPA, ZA read and ZA store is an
-// INSTRUCTION IMMEDIATE, so tiles 0 and 1 are spelled out at each read or store
-// (`t == 0 ? read(0) : read(1)`, ep_rows(Tile<0>{}) / ep_rows(Tile<1>{})) inside
-// ONE store loop over t. A separate store body per tile doubles the inlined
-// store code, and the register pressure spills alpha/beta around every
-// out-of-line epilogue call (1.3-1.6x on the col-major epilogue, measured).
-//
-// STRUCTURE (one large function on purpose):
-//   1. Setup: predicates, alpha/beta splats, the bias-fold decision (a leading
-//      ADD_COL bias, with beta==1 && !read_dst, is folded into ZA via a rank-1
-//      FMOPA so the store reverts to the pure fast path), and `pure` (overwrite,
-//      no epilogue) detection.
-//   2. Cache blocking: jc->ic->mt->nt loops sized so the A- and B-blocks fit the
-//      shared L2 (when the whole problem fits, the outer loops run once).
-//   3. K-loop: per (mt, nt-pair), zero/bias-init ZA, then the unrolled-by-4
-//      multi-vector LD1H + 8-MOPA inner loop over K, plus a scalar K-tail.
-//   4. Store / epilogue hook, per N-tile, branching on output layout:
-//        - `pure`: direct single-instruction ZA->C store (st1h vertical for
-//          col-major, horizontal for row-major) -- no read/scale/store.
-//        - with an epilogue: the NODE-MAJOR register-resident store
-//          (ep_store_rowmajor / ep_store_colmajor, epilogue_tile.h) -- read a
-//          block of 4 rows or columns, dispatch each node once per block. A
-//          col-major TENSOR graph (a strided gather) takes the scalar path.
-//        - fully strided: materialize a 32x32 scratch tile and store scalar-wise.
-//
-// REGISTER-FRAGILE / DO NOT SPLIT. This function is intentionally monolithic. The
-// store arms inline so the live ZA slice never bounces through memory, and the
-// codegen here is sensitive to register pressure -- the bias-fold is restricted to
-// the bias-ONLY case precisely because folding through the relu store perturbs
-// this layout and costs more than it saves. Splitting streaming_tiles into smaller
-// functions costs ~8% of shared GEMM throughput: the streaming/ZA state and the
-// inlined store stop composing. The monolith is load-bearing; benchmark ANY
-// restructuring against examples/bench.rs and examples/epilogue_bench.rs (and run
-// the correctness suite) before committing.
-// =============================================================================
+// The MOPA loop nest: za0 accumulates N-tile nt and za1 nt+1, so consecutive MOPAs
+// never wait on the same tile. One function on purpose: split up, or with a store body
+// per tile, it spills around the epilogue calls (8% on the plain GEMM, 1.3-1.6x on the
+// col-major epilogue). Benchmark any restructuring.
+
 // L2 blocking budget in 32-wide tiles.
-static inline size_t half_budget(size_t k) {
+SME_INLINE size_t half_budget(size_t k) __arm_streaming_compatible {
     size_t tile_bytes = ep_cmul(k, 32) * sizeof(uint16_t);
     size_t b = (8u * 1024 * 1024) / (tile_bytes ? tile_bytes : 1);
     return b < 4 ? 4 : b;
 }
 
 // N-block width shared by the driver and streaming_tiles; even, split evenly.
-static inline size_t half_nc_blk(size_t k, size_t span) {
+SME_INLINE size_t half_nc_blk(size_t k, size_t span) __arm_streaming_compatible {
     size_t nc = (half_budget(k) / 2) & ~(size_t)1;
     if (nc < 2) nc = 2;
     if (nc >= span) return span;
@@ -349,67 +340,29 @@ static inline size_t half_nc_blk(size_t k, size_t span) {
     return (w + 1) & ~(size_t)1;
 }
 
-// [nt_lo, nt_hi) is the N-tile (pad) sub-range this invocation owns -- pass
-// (0, n_tiles_pad) for the whole problem, or an even-aligned slice for the
-// N-parallel flat-M path (see run_packed_core). Must be pair-aligned (even) so
-// the dual-tile lockstep never splits a pair across workers. `b_pack` points at
-// tile nt_lo, so a caller can hand in one N-block's panel on its own.
-template <class T, bool Scale>
+// [nt_lo, nt_hi) must be pair-aligned (even); b_pack points at tile nt_lo.
+template <class T, HalfOp Op>
 __arm_locally_streaming __arm_new("za") static void streaming_tiles(
     T *dst, long dst_cs, long dst_rs, const T *a_pack, const T *b_pack, size_t m, size_t n,
-    size_t k, size_t mt_lo, size_t mt_hi, size_t n_tiles, size_t nt_lo, size_t nt_hi, float alpha,
-    float beta, int read_dst, const ep_desc16 *ep) {
+    size_t k, size_t mt_lo, size_t mt_hi, size_t n_tiles, size_t nt_lo, size_t nt_hi,
+    const HalfEpi<T> &e) {
     using A = Mopa<T, T>;
     svbool_t p16 = svptrue_b16();
-    // SME2 multi-vector LD1H: one load pulls 4 contiguous depth-vectors of a
-    // packed [k,32] panel into a z-group, cutting the inner loop from 12 single
-    // loads to 3. Throughput-neutral (the MOPA unit is the bottleneck), but
-    // fewer uops and less load-port pressure under multi-cluster contention.
     svcount_t pn = svptrue_c16();
     const Vec<T> z16 = Sve<T>::zero();
-    const Vec<T> va = Sve<T>::dup((T)alpha);
-    const Vec<T> vb = Sve<T>::dup((T)beta);
+    const Vec<T> va = e.template va<T>(), vb = e.template vb<T>();
     size_t per_tile = ep_cmul(k, 32);
     int col_major = (dst_rs == 1);
     int row_major = (dst_cs == 1);
-    // Fold a leading per-column bias (ADD_COL) into the ZA accumulator before the
-    // K-loop MOPAs via a rank-1 FMOPA (ones[r] * bias[c] = bias[c]), then drop it
-    // from the store-time op-graph. Requires beta==1 (the store applies beta*acc,
-    // which would also scale a pre-loaded bias) and !read_dst. The fold adds bias
-    // in the 16-bit ZA element domain (bias-first, then accumulate) instead of
-    // after accumulation -- a rounding-order change that stays within the sqrt(k)
-    // test tolerance for the 16-bit-accumulate path. Gated to a bias-ONLY graph:
-    // the bias then vanishes (the store reverts to the direct single-instruction
-    // path) for free. (bias+activation keeps the cheaper in-store add: folding it
-    // perturbs the layout-sensitive store codegen and costs more on the relu
-    // store than the fold saves, so the fold is restricted to the bias-only case.)
-    int fold_bias =
-        ep && ep->n_nodes == 1 && beta == 1.0f && !read_dst && ep->nodes[0].op == EP_OP_ADD_COL;
-    const T *fold_bias_ptr = fold_bias ? (const T *)ep->nodes[0].ptr : NULL;
-    const ep_desc16 *ep_eff = fold_bias ? NULL : ep;
-    int has_ep = ep_eff && ep_eff->n_nodes > 0;
-    int pure = (beta == 1.0f && !read_dst && !has_ep);
-    const EpNode *nodes = has_ep ? ep_eff->nodes : NULL;
-    uint32_t n_nodes = has_ep ? ep_eff->n_nodes : 0;
-    EpColGraph::Maybe colg = EpColGraph::of(nodes, n_nodes);
+    const T *fold_bias = e.bias;
+    const EpNode *nodes = e.nodes;
+    uint32_t n_nodes = e.n_nodes;
+    constexpr bool pure = Op == HalfOp::Plain, Scale = Op == HalfOp::Scaled;
+    bool has_ep = !pure && n_nodes > 0;
+    int read_dst = e.reads;
+    EpColGraph::Maybe colg = e.col;
 
-    // Cache blocking (BLIS jc->ic->mt->nt). Each packed tile-panel is
-    // k*32*2 bytes. Pick N- and M-block tile counts so the B-block and the
-    // A-block both fit L2: the B-block stays resident across the inner M-tiles,
-    // the A-block across the inner N-tiles, so each panel streams from DRAM once
-    // instead of once per opposing tile. When the whole problem already fits,
-    // the blocks span everything and the outer loops run once (no overhead vs
-    // the flat path). This is what keeps 4096-and-up compute-bound instead of
-    // collapsing to DRAM bandwidth.
-    //
-    // The 8 MB is sized to the SMALLER cluster, not the P-cluster: chunks go to
-    // both, and on M5 the E-cluster L2 is 6 MB against the P-cluster's 16
-    // (hw.perflevel1/0.l2cachesize), so a P-sized block thrashes the E workers
-    // that share the loop. Sweeping 8 / 16 / 24 MB over 2048^3 through
-    // 1024x8192x8192, f16 and bf16, moves nothing outside +-3% run-to-run noise
-    // and not monotonically -- these shapes are MOPA-bound, so the budget is not
-    // a live knob here. (Q4 is the exception: there it also sets how many full
-    // dequant passes run, which is why 16 MB wins in gemm_f16f16_q4.h.)
+    // Cache blocking (BLIS jc->ic): A-block and B-block both resident in L2.
     size_t budget_tiles = half_budget(k);
     size_t nt_span = nt_hi - nt_lo;
     size_t nc = half_nc_blk(k, nt_span);
@@ -430,20 +383,13 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
                     const T *b0 = b_pack + (nt - nt_lo) * per_tile;
                     const T *b1 = b_pack + (nt + 1 - nt_lo) * per_tile;
 
-                    // Dual-tile accumulate: za0 and za1 are independent, so the two
-                    // MOPAs per K-step issue back-to-back with no RAW stall. Unrolled
-                    // by 4 so the A-loads run ahead of the MOPAs and the za0/za0 RAW
-                    // distance is fully covered by the interleaved za1 work.
                     if (fold_bias) {
-                        bias_init_za(p16, fold_bias_ptr, nt, n);
+                        bias_init_za(p16, fold_bias, nt, n);
                     } else {
                         svzero_za();
                     }
                     size_t d = 0;
                     for (; d + 4 <= k; d += 4) {
-                        // One multi-vector LD1H per panel loads 4 contiguous depth-
-                        // vectors (z-group) -- 3 load instructions instead of 12, so
-                        // the load port does not gate the 8 MOPAs.
                         auto A4 = svld1_x4(pn, at + d * 32);
                         auto U = svld1_x4(pn, b0 + d * 32);
                         auto V = svld1_x4(pn, b1 + d * 32);
@@ -496,27 +442,16 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
                                 else
                                     ep_cols<Scale>(Tile<1>{}, p16, pst, z16, cbase, dst_cs, ncols,
                                                    vb, va, read_dst, *colg, m0, n0);
+                            } else if (has_ep) {
+                                store_scalar(dst + (long)m0 * dst_rs + (long)n0 * dst_cs, dst_cs,
+                                             dst_rs, t, m0, n0, mrows, ncols, e);
                             } else {
                                 for (size_t c = 0; c < ncols; c++) {
                                     T *col = dst + (long)(n0 + c) * dst_cs + (long)m0 * dst_rs;
                                     Vec<T> acc = (t == 0)
                                                      ? svread_ver_za16_m(z16, p16, 0, (uint32_t)c)
                                                      : svread_ver_za16_m(z16, p16, 1, (uint32_t)c);
-                                    if (has_ep) {
-                                        // TENSOR present: col-major tensor is a strided
-                                        // gather, so materialize the M-column and apply
-                                        // the whole op-graph scalar-wise.
-                                        T tmp[32];
-                                        svst1(pst, tmp, acc);
-                                        for (size_t r = 0; r < mrows; r++) {
-                                            float v = (float)tmp[r] * beta;
-                                            v = ep_scalar<T>(nodes, n_nodes, v, m0 + r, n0 + c);
-                                            T *cell = col + (long)r * dst_rs;
-                                            *cell = (T)(read_dst ? alpha * (float)(*cell) + v : v);
-                                        }
-                                    } else {
-                                        store_slice(p16, pst, col, acc, vb, read_dst, va);
-                                    }
+                                    store_slice(p16, pst, col, acc, vb, read_dst, va);
                                 }
                             }
                         } else if (row_major) {
@@ -557,22 +492,8 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
                                 }
                             }
                         } else {
-                            T scratch[32 * 32];
-                            svbool_t pg = svwhilelt_b16((uint64_t)0, (uint64_t)32);
-                            for (uint32_t r = 0; r < 32; r++) {
-                                Vec<T> row = (t == 0) ? svread_hor_za16_m(z16, p16, 0, r)
-                                                      : svread_hor_za16_m(z16, p16, 1, r);
-                                svst1(pg, scratch + (size_t)r * 32, row);
-                            }
-                            for (size_t r = 0; r < mrows; r++)
-                                for (size_t c = 0; c < ncols; c++) {
-                                    float ab = (float)scratch[r * 32 + c] * beta;
-                                    if (has_ep)
-                                        ab = ep_scalar<T>(nodes, n_nodes, ab, m0 + r, n0 + c);
-                                    T *cell =
-                                        dst + (long)(m0 + r) * dst_rs + (long)(n0 + c) * dst_cs;
-                                    *cell = (T)(read_dst ? alpha * (float)(*cell) + ab : ab);
-                                }
+                            store_scalar(dst + (long)m0 * dst_rs + (long)n0 * dst_cs, dst_cs,
+                                         dst_rs, t, m0, n0, mrows, ncols, e);
                         }
                     }
                 }
@@ -586,12 +507,11 @@ static inline void run_streaming(T *dst, long dst_cs, long dst_rs, const T *a_pa
                                  size_t m, size_t n, size_t k, size_t mt_lo, size_t mt_hi,
                                  size_t n_tiles, size_t nt_lo, size_t nt_hi, float alpha,
                                  float beta, int read_dst, const ep_desc16 *ep) {
-    if (half_scales(beta, ep))
-        streaming_tiles<T, true>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, k, mt_lo, mt_hi,
-                                 n_tiles, nt_lo, nt_hi, alpha, beta, read_dst, ep);
-    else
-        streaming_tiles<T, false>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, k, mt_lo, mt_hi,
-                                  n_tiles, nt_lo, nt_hi, alpha, beta, read_dst, ep);
+    const HalfEpi<T> e(Combine<float>(alpha, beta, read_dst), ep, true);
+    half_dispatch(e, [&]<HalfOp Op>() {
+        streaming_tiles<T, Op>(dst, dst_cs, dst_rs, a_pack, b_pack, m, n, k, mt_lo, mt_hi, n_tiles,
+                               nt_lo, nt_hi, e);
+    });
 }
 
 // Row-major B read in place (`b` is B's column 0, row stride b_rs) for the tile
@@ -600,16 +520,18 @@ static inline void run_streaming(T *dst, long dst_cs, long dst_rs, const T *a_pa
 // writes the pair out as packed [2][k][32] tiles, so later M-tiles can run the
 // packed kernel instead of re-walking B's rows. Row-major C only.
 template <class T>
-__arm_locally_streaming __arm_new("za") static void run_direct(
-    T *dst, long dst_rs, const T *a_pack, const T *b, long b_rs, size_t m, size_t n, size_t k,
-    size_t mt_lo, size_t mt_hi, size_t nt, T *cap, float alpha, float beta, int read_dst) {
+__arm_locally_streaming __arm_new("za") static void run_direct(T *dst, long dst_rs, const T *a_pack,
+                                                               const T *b, long b_rs, size_t m,
+                                                               size_t n, size_t k, size_t mt_lo,
+                                                               size_t mt_hi, size_t nt, T *cap,
+                                                               const Combine<float> &comb) {
     using A = Mopa<T, T>;
     svbool_t p16 = svptrue_b16();
     svcount_t pn = svptrue_c16();
     const Vec<T> z16 = Sve<T>::zero();
-    const Vec<T> va = Sve<T>::dup((T)alpha);
-    const Vec<T> vb = Sve<T>::dup((T)beta);
-    int pure = (beta == 1.0f && !read_dst);
+    const Vec<T> va = comb.va<T>(), vb = comb.vb<T>();
+    bool pure = comb.plain();
+    int read_dst = comb.reads;
     size_t per_tile = ep_cmul(k, 32), kfull = k & ~(size_t)3, n_tiles = (n + 31) / 32;
     const T *bt = b + nt * 32;
     svcount_t pc = svwhilelt_c16((uint64_t)nt * 32, (uint64_t)n, 2);
@@ -690,66 +612,30 @@ static int run_packed_core(size_t m, size_t n, size_t k, uint16_t *dst, long dst
     const T *bp = (const T *)b_pack;
     T *d = (T *)dst;
 
-    int big = ep_flops(m, n, k) >= (1u << 21);
     if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
         GemvRows<T> rows;
         if (!gemv_rows(&rows, a, lhs_rs, lhs_cs, m, k, apack_scratch<T>)) return -1;
         HalfRows<T> out(d, dst_rs, n, alpha, beta, read_dst, ep);
-        gemv_packed_run<Mopa<T, T>>(out, rows, m, bp, k, n_tiles, 4, big);
+        gemv_packed_run<Mopa<T, T>>(out, rows, m, bp, k, n_tiles, 4, gemv_spreads(m, n, k));
         return 0;
     }
+    bool spread = gemm_spreads<Mopa<T, T>>(m, n, k);
 
-    // n_tiles==1 (n<=32) row-major: the dual-tile scheme wastes za1 on the pad
-    // N-tile (~2x slow per flop). run_narrow_rowmajor pairs two M-tiles against the
-    // single B-tile instead. Same M-chunk parallelism; just a different inner loop.
+    // One N-tile: pair two M-tiles against it instead of a pad tile.
     int narrow = (n_tiles == 1 && dst_cs == 1);
-    // ODD N-TILE TAIL. streaming_tiles pairs N-tiles into za0/za1, so an odd tile
-    // count leaves the final pair's za1 accumulating the zero pad tile -- it
-    // wastes 1/(2*ceil(n_tiles/2)) of all MOPA issue, measured ~10% at
-    // n_tiles=9 (3.86 vs 4.30/4.32 TF/s at the even neighbours). Handing that
-    // last tile to run_narrow_rowmajor instead pairs two M-tiles against it, so
-    // both ZA tiles stay productive. A-traffic is unchanged: the tile was
-    // already being read once either way.
-    //
-    // Not when the bias folds. streaming_tiles folds a leading ADD_COL into ZA via
-    // a rank-1 MOPA while run_narrow_rowmajor applies it at the store, so
-    // splitting a folded call would round the two halves of one output
-    // differently. Same predicate as `fold_bias` inside streaming_tiles.
-    int fold_bias_here =
-        ep && ep->n_nodes == 1 && beta == 1.0f && !read_dst && ep->nodes[0].op == EP_OP_ADD_COL;
-    int odd_tail = (n_tiles > 1) && (n_tiles & 1) && dst_cs == 1 && !fold_bias_here;
-    // Two tiles per chunk. The clusters are asymmetric, so fine chunks let
-    // dispatch_apply work-steal instead of stalling on the slow half: 2 beats 4
-    // by ~5% geomean and 9-13% at 256^3/512^3/4096^3. 1 beats 2 on 1024^3/2048^3
-    // but loses 8% on 16384x512x512. Must stay EVEN -- run_narrow_rowmajor pairs
-    // M-tiles, and an odd chunk would idle za1.
+    // The same for an odd last N-tile, unless the bias folds: the two kernels would
+    // round it differently.
+    int odd_tail = (n_tiles > 1) && (n_tiles & 1) && dst_cs == 1 &&
+                   !half_folds_bias(Combine<float>(alpha, beta, read_dst), ep);
+    // Fine enough to steal across the clusters; even, as the narrow kernel pairs M-tiles.
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    // Flat-M (few M-tiles) but large and wide: M is the only parallel axis, so the
-    // M-chunk scheme would run this on ONE cluster. Parallelize over N instead --
-    // pack all of A once (cheap, m_tiles is small) into a shared buffer, then hand
-    // even-aligned N-tile-pair chunks to both clusters. C columns per chunk are
-    // disjoint; A and B are read-only and shared.
-    // Tiles per chunk; must stay even so a dual-tile pair is never split. Every
-    // chunk re-streams the whole A-panel for its N-range, so halving this to 2
-    // buys parallelism more slowly than it adds traffic: 0.87-1.03x across
-    // m<=64, n=64..512, k=4096..8192, worse on 5 of 7 shapes.
+    // One M-chunk but wide: split N instead, A packed once and shared. Even, so a tile
+    // pair is never split; fewer than 4 re-reads A more than it gains.
     size_t N_CHUNK = 4;
     size_t nn_chunks = (n_tiles_pad + N_CHUNK - 1) / N_CHUNK;
-    // THREE chunks, not two. A 2-way split is slower than not splitting at all:
-    // 1.03-1.15x serial across n=160..256, k=512..16384, m=1..64, both dtypes,
-    // fading to parity by k=32768 where B-streaming dominates. The clusters are
-    // asymmetric, so a 2-way split's makespan is the E-cluster's half, which
-    // costs more than running the whole thing on the caller's cluster; from 3
-    // chunks up dispatch_apply can work-steal and the split pays again.
-    //
-    // Not the same as the M-chunk path below, where a 2-way split *wins*
-    // (forcing it serial measures 0.78-0.97x): those chunks pack their own A
-    // slice, so a second cluster overlaps NEON packing with MOPA issue. Here A
-    // is packed once up front and the chunks are pure MOPA, with nothing to
-    // overlap. Nor is it the allocator -- swapping this malloc for the
-    // thread-local scratch measures 1.00-1.01x.
-    if (n_chunks <= 1 && big && nn_chunks >= 3) {
+    // From three chunks: a 2-way split ends on the E-cluster's half (1.03-1.15x serial).
+    if (n_chunks <= 1 && spread && nn_chunks >= 3) {
         T *a_pack = (T *)malloc(ep_cmul(ep_cmul(m_tiles, per_tile), sizeof(T)));
         if (a_pack) {
             packa(a_pack, a, m, k, lhs_rs, lhs_cs, 0, m_tiles, per_tile);
@@ -777,7 +663,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, uint16_t *dst, long dst
         }
         // malloc failed: fall through to the serial path.
     }
-    if (n_chunks <= 1 || !big) {
+    if (n_chunks <= 1 || !spread) {
         // Serial: per-thread reusable scratch, no per-call malloc/free.
         T *a_pack = apack_scratch<T>(ep_cmul(ep_cmul(m_tiles, per_tile), sizeof(T)));
         if (!a_pack) return -1;
@@ -887,15 +773,15 @@ static int run_panels(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs,
     size_t per_tile = ep_cmul(k, 32);
     // As run_packed_core: the odd last tile goes M-paired through
     // run_narrow_rowmajor, unless a lone bias folds into ZA.
-    int fold_bias =
-        ep && ep->n_nodes == 1 && beta == 1.0f && !read_dst && ep->nodes[0].op == EP_OP_ADD_COL;
-    int odd_tail = (n_tiles & 1) && dst_cs == 1 && !fold_bias;
+    int odd_tail =
+        (n_tiles & 1) && dst_cs == 1 && !half_folds_bias(Combine<float>(alpha, beta, read_dst), ep);
     size_t nt_end = odd_tail ? n_tiles - 1 : n_tiles_pad;
     size_t nc_blk = nt_end ? half_nc_blk(k, nt_end) : 2;
     size_t n_blocks = nt_end ? (nt_end + nc_blk - 1) / nc_blk : 1;
     size_t M_CHUNK = 2, n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    // GEMM items per block: M-chunks x N-subranges, at least RING_ITEMS of them.
-    size_t n_sub = (RING_ITEMS + n_chunks - 1) / n_chunks, max_sub = (nc_blk + 1) / 2;
+    bool spread = gemm_spreads<Mopa<T, T>>(m, n, k);
+    // GEMM items per block: M-chunks x N-subranges.
+    size_t n_sub = spread ? (RING_ITEMS + n_chunks - 1) / n_chunks : 1, max_sub = (nc_blk + 1) / 2;
     if (n_sub > max_sub) n_sub = max_sub;
     size_t ns = ((nc_blk + n_sub - 1) / n_sub + 1) & ~(size_t)1; // tiles per subrange
     n_sub = (nc_blk + ns - 1) / ns;
@@ -916,7 +802,7 @@ static int run_panels(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs,
     if (n_chunks <= 1) packa(a_pack, a, m, k, lhs_rs, lhs_cs, 0, m_tiles, per_tile);
 
     ring_run(
-        n_blocks, n_d, n_chunks * n_sub, ctr,
+        spread ? RING_WORKERS : 1, n_blocks, n_d, n_chunks * n_sub, ctr,
         ^(size_t sd, size_t j) {
           size_t lo = sd * nc_blk;
           T *slot = pool + (sd % RING_SLOTS) * slot_elems;
@@ -962,7 +848,7 @@ static int run_panels(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs,
 template <class T>
 static int run_cols(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs, long lhs_cs,
                     size_t m, size_t n, size_t k, float alpha, float beta, int read_dst, const T *b,
-                    long rhs_rs, long rhs_cs) {
+                    long rhs_rs, long rhs_cs, bool spread) {
     size_t m_tiles = (m + 31) / 32, n_tiles = (n + 31) / 32;
     size_t per_tile = ep_cmul(k, 32);
     int odd_tail = (n_tiles & 1) && dst_cs == 1;
@@ -978,14 +864,14 @@ static int run_cols(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs, l
                  (m_tiles <= 2 || (row_bytes & (row_bytes - 1)) != 0);
     size_t n_items = direct ? (n_tiles + 1) / 2 : nt_end ? (nt_end + NC - 1) / NC : 1;
     size_t n_units = n_chunks + n_items;
-    size_t W = n_units < 12 ? n_units : 12;
+    size_t W = col_workers(spread, n_units);
     size_t panel = ep_cmul(NC + 1, per_tile);
     std::atomic<size_t> *ctr;
     T *pool = (T *)ring_pool(2 + n_chunks, ep_cmul(ep_cmul(W, panel), sizeof(T)), &ctr);
     T *a_pack = apack_scratch<T>(ep_cmul(ep_cmul(m_tiles, per_tile), sizeof(T)));
     if (!pool || !a_pack) return -1;
     std::atomic<size_t> *cur = ctr, *a_cnt = ctr + 1, *a_done = ctr + 2;
-    dispatch_apply(W, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t w) {
+    run_workers(W, ^(size_t w) {
       T *bt = pool + w * panel;
       for (size_t i; (i = cur->fetch_add(1, std::memory_order_relaxed)) < n_units;) {
           if (i < n_chunks) {
@@ -1006,7 +892,7 @@ static int run_cols(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs, l
               while (!a_done[0].load(std::memory_order_acquire))
                   __builtin_arm_yield();
               run_direct(dst, dst_rs, a_pack, b, rhs_rs, m, n, k, 0, 1, t0, m_tiles > 1 ? bt : NULL,
-                         alpha, beta, read_dst);
+                         Combine<float>(alpha, beta, read_dst));
           } else {
               size_t tq = t1 < n_tiles ? t1 : n_tiles;
               if (t0 < tq) pack_b_range(bt, b, rhs_rs, rhs_cs, n, k, t0, tq);
@@ -1045,13 +931,13 @@ static int run_gemv_cols(T *dst, long dst_rs, const T *a, long lhs_rs, long lhs_
                          long rhs_rs, long rhs_cs) {
     size_t n_tiles = (n + 31) / 32, per_tile = ep_cmul(k, 32);
     size_t G = 4, n_items = (n_tiles + G - 1) / G;
-    size_t W = n_items < 12 ? n_items : 12;
+    size_t W = col_workers(gemv_spreads(m, n, k), n_items);
     std::atomic<size_t> *cur;
     T *pool = (T *)ring_pool(1, ep_cmul(ep_cmul(W * G, per_tile), sizeof(T)), &cur);
     GemvRows<T> rows;
     if (!pool || !gemv_rows(&rows, a, lhs_rs, lhs_cs, m, k, apack_scratch<T>)) return -1;
     HalfRows<T> out(dst, dst_rs, n, alpha, beta, read_dst, NULL);
-    dispatch_apply(W, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t w) {
+    run_workers(W, ^(size_t w) {
       T *bt = pool + w * G * per_tile;
       for (size_t i; (i = cur->fetch_add(1, std::memory_order_relaxed)) < n_items;) {
           size_t t0 = i * G, t1 = t0 + G < n_tiles ? t0 + G : n_tiles;
@@ -1067,52 +953,36 @@ static int run(size_t m, size_t n, size_t k, uint16_t *dst, long dst_cs, long ds
                const uint16_t *lhs, long lhs_cs, long lhs_rs, const uint16_t *rhs, long rhs_cs,
                long rhs_rs, uint16_t alpha_bits, uint16_t beta_bits) {
     if (m == 0 || n == 0) return 0;
-    size_t per_tile = ep_cmul(k, 32);
-    int big = ep_flops(m, n, k) >= (1u << 21);
-    if (m <= GEMV_ROWS_MAX && dst_cs == 1 && rhs_cs == 1 && rhs_rs > 0) {
-        // Row-major B: the GEMV reads it in place, nothing to pack.
-        T *d = (T *)dst;
-        const T *b = (const T *)rhs;
-        float alpha = read_dst ? half_from_bits<T>(alpha_bits) : 0.0f;
-        float beta = half_from_bits<T>(beta_bits);
-        GemvRows<T> rows;
-        if (!gemv_rows(&rows, (const T *)lhs, lhs_rs, lhs_cs, m, k, apack_scratch<T>)) return -1;
-        HalfRows<T> out(d, dst_rs, n, alpha, beta, read_dst, NULL);
-        gemv_rowb_run<Mopa<T, T>>(out, rows, m, b, rhs_rs, n, k, (n + 31) / 32, 16, big);
-        return 0;
+    T *d = (T *)dst;
+    const T *a = (const T *)lhs, *b = (const T *)rhs;
+    float alpha = read_dst ? half_from_bits<T>(alpha_bits) : 0.0f;
+    float beta = half_from_bits<T>(beta_bits);
+    if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
+        if (rhs_cs == 1 && rhs_rs > 0) {
+            GemvRows<T> rows;
+            if (!gemv_rows(&rows, a, lhs_rs, lhs_cs, m, k, apack_scratch<T>)) return -1;
+            HalfRows<T> out(d, dst_rs, n, alpha, beta, read_dst, NULL);
+            gemv_rowb_run<Mopa<T, T>>(out, rows, m, b, rhs_rs, n, k, (n + 31) / 32, 16,
+                                      gemv_spreads(m, n, k));
+            return 0;
+        }
+        return run_gemv_cols(d, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst, b,
+                             rhs_rs, rhs_cs);
     }
-    if (big) {
-        T *d = (T *)dst;
-        const T *a = (const T *)lhs, *b = (const T *)rhs;
-        float alpha = read_dst ? half_from_bits<T>(alpha_bits) : 0.0f;
-        float beta = half_from_bits<T>(beta_bits);
-        if (m <= GEMV_ROWS_MAX && dst_cs == 1)
-            return run_gemv_cols(d, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst, b,
-                                 rhs_rs, rhs_cs);
-        if (use_cols(m, n, ep_cmul(ep_cmul(m, k), sizeof(T))))
-            return run_cols(d, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst, b,
-                            rhs_rs, rhs_cs);
-        return run_panels(d, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst,
-                          (const ep_desc16 *)NULL, (size_t)1 << 16,
-                          ^(T *out, size_t t0, size_t t1) {
-                            pack_b_range(out, b, rhs_rs, rhs_cs, n, k, t0, t1);
-                          });
-    }
-    size_t n_tiles_pad = (((n + 31) / 32) + 1) & ~(size_t)1;
-    T *b_pack = (T *)calloc(ep_cmul(n_tiles_pad, per_tile), sizeof(T));
-    if (!b_pack) return -1;
-    packb(b_pack, (const T *)rhs, n, k, rhs_rs, rhs_cs, (n + 31) / 32);
-    int rc = run_packed<T>(m, n, k, dst, dst_cs, dst_rs, read_dst, lhs, lhs_cs, lhs_rs,
-                           (const uint16_t *)b_pack, alpha_bits, beta_bits, NULL);
-    free(b_pack);
-    return rc;
+    bool spread = gemm_spreads<Mopa<T, T>>(m, n, k);
+    if (!spread || use_cols(m, n, ep_cmul(ep_cmul(m, k), sizeof(T))))
+        return run_cols(d, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst, b,
+                        rhs_rs, rhs_cs, spread);
+    return run_panels(d, dst_cs, dst_rs, a, lhs_rs, lhs_cs, m, n, k, alpha, beta, read_dst,
+                      (const ep_desc16 *)NULL, (size_t)1 << 16, ^(T *out, size_t t0, size_t t1) {
+                        pack_b_range(out, b, rhs_rs, rhs_cs, n, k, t0, t1);
+                      });
 }
 
 // One row-major GEMM (C = A@B overwrite), already in streaming mode. B is read
 // straight from the row-major input (a 32-column tile at depth d is contiguous)
-// and each A tile is transposed through ZA tile 0 into `a_scr` ([k][32]) -- a
-// load into a tile row comes back out as a column -- so nothing is packed
-// outside the streaming session. `nodes` apply at the per-row store, as
+// and each A tile is transposed through ZA into `a_scr` ([k][32]), so nothing is
+// packed outside the streaming session. `nodes` apply at the per-row store, as
 // streaming_tiles's row-major path does.
 template <class T>
 static void batch_one(T *dst, const T *a, const T *b, T *a_scr, size_t m, size_t n, size_t k,
@@ -1128,15 +998,7 @@ static void batch_one(T *dst, const T *a, const T *b, T *a_scr, size_t m, size_t
     for (size_t mt = 0; mt < m_tiles; mt++) {
         size_t m0 = mt * 32;
         size_t mrows = (m - m0 < 32) ? (m - m0) : 32;
-        for (size_t d0 = 0; d0 < k; d0 += 32) {
-            size_t dc = k - d0 < 32 ? k - d0 : 32;
-            svbool_t pk = svwhilelt_b16((uint64_t)0, (uint64_t)dc);
-            svzero_za();
-            for (size_t r = 0; r < mrows; r++)
-                svld1_hor_za16(0, (uint32_t)r, pk, a + (m0 + r) * k + d0);
-            for (size_t c = 0; c < dc; c++)
-                svst1_ver_za16(0, (uint32_t)c, p16, a_scr + (d0 + c) * 32);
-        }
+        pack_band_za<A>(a_scr, a + m0 * k, (long)k, k, mrows);
         for (size_t nt = 0; nt < n_tiles; nt += 2) {
             size_t n0 = nt * 32;
             size_t n1 = n0 + 32;
@@ -1196,8 +1058,7 @@ static int run_batched_ep(size_t count, size_t m, size_t n, size_t k, uint16_t *
                           const uint16_t *lhs, const uint16_t *rhs, const ep_desc16 *ep) {
     if (count == 0 || m == 0 || n == 0) return 0;
     size_t n_tiles = (n + 31) / 32;
-    // A scratch for one M-tile, rounded up to whole 32-deep transpose blocks.
-    T *a_scr = apack_scratch<T>(ep_cmul(ep_cmul((k + 31) & ~(size_t)31, 32), sizeof(T)));
+    T *a_scr = apack_scratch<T>(ep_cmul(ep_cmul(k, 32), sizeof(T))); // one M-tile
     if (!a_scr) return -1;
     return na_run((T *)dst, count * m, n, (long)n, 1, ep, [&](const ep_desc16 *kep) {
         int has_ep = kep && kep->n_nodes > 0;

@@ -15,6 +15,7 @@
 #define SME_GEMM_PACK_H
 
 #include <arm_neon.h>
+#include <arm_sme.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -231,6 +232,102 @@ pack_band_blocks(typename A::T *dst, const typename A::T *src, long depth_stride
     return b;
 }
 
+// --- transpose through ZA (3-6x the NEON ladder from cache) ---
+//
+// Lane i loads into column i of a tile; row r reads back as depth group r.
+template <size_t U, int Z>
+SME_INLINE void za_ld_lane(uint32_t i, svbool_t p,
+                           const uint8_t *x) __arm_streaming __arm_inout("za") {
+    if constexpr (U == 2)
+        svld1_ver_za16(Z, i, p, x);
+    else if constexpr (U == 4)
+        svld1_ver_za32(Z, i, p, x);
+    else
+        svld1_ver_za64(Z, i, p, x);
+}
+// Rows [r, r + 4) of tile Z, under pn.
+template <size_t U, int Z>
+SME_INLINE void za_st_groups(uint32_t r, svcount_t pn, uint8_t *x) __arm_streaming __arm_in("za") {
+    if constexpr (U == 2)
+        svst1(pn, x, svreinterpret_u8(svread_hor_za16_u16_vg4(Z, r)));
+    else if constexpr (U == 4)
+        svst1(pn, x, svreinterpret_u8(svread_hor_za32_u32_vg4(Z, r)));
+    else
+        svst1(pn, x, svreinterpret_u8(svread_hor_za64_u64_vg4(Z, r)));
+}
+
+// Depth groups [d, full) of one band, T tiles in flight, then T/2, ..., 1 and a
+// partial block. Lanes past `valid` are zero.
+template <class A, int T>
+SME_INLINE void za_transpose(size_t &d, uint8_t *dst, const uint8_t *src, long lane_bytes,
+                             size_t full, size_t valid) __arm_streaming __arm_inout("za") {
+    constexpr size_t L = A::kTile, U = 64 / L;
+    svbool_t p = svptrue_b8();
+    svcount_t pn = svptrue_c8();
+    auto rows = [&] [[gnu::always_inline]] (auto z) __arm_streaming __arm_inout("za") {
+        for (uint32_t r = 0; r < L; r += 4)
+            za_st_groups<U, z>(r, pn, dst + (d + z * L + r) * 64);
+    };
+    for (; d + T * L <= full; d += T * L) {
+        if (valid < L) svzero_za();
+        const uint8_t *s = src + d * U;
+        for (uint32_t i = 0; i < valid; i++, s += lane_bytes) {
+            za_ld_lane<U, 0>(i, p, s);
+            if constexpr (T > 1) za_ld_lane<U, 1>(i, p, s + 64);
+            if constexpr (T > 2) {
+                za_ld_lane<U, 2>(i, p, s + 128);
+                za_ld_lane<U, 3>(i, p, s + 192);
+            }
+        }
+        rows(Tile<0>{});
+        if constexpr (T > 1) rows(Tile<1>{});
+        if constexpr (T > 2) {
+            rows(Tile<2>{});
+            rows(Tile<3>{});
+        }
+    }
+    if constexpr (T > 1) {
+        za_transpose<A, T / 2>(d, dst, src, lane_bytes, full, valid);
+    } else if (d < full) {
+        size_t w = full - d;
+        svbool_t pw = svwhilelt_b8((uint64_t)0, (uint64_t)(w * U));
+        if (valid < L) svzero_za();
+        const uint8_t *s = src + d * U;
+        for (uint32_t i = 0; i < valid; i++, s += lane_bytes)
+            za_ld_lane<U, 0>(i, pw, s);
+        for (uint32_t r = 0; r < w; r += 4)
+            za_st_groups<U, 0>(r, svwhilelt_c8((uint64_t)r * 64, (uint64_t)w * 64, 4),
+                               dst + (d + r) * 64);
+        d = full;
+    }
+}
+
+// pack_depth_groups for a caller in streaming mode; clobbers ZA.
+template <class A>
+SME_INLINE void pack_band_za(typename A::T *dst, const typename A::T *src, long lane_stride,
+                             size_t full, size_t valid) __arm_streaming __arm_inout("za") {
+    size_t d = 0;
+    za_transpose<A, A::kTile == 32 ? 2 : 4>(d, (uint8_t *)dst, (const uint8_t *)src,
+                                            lane_stride * (long)sizeof(typename A::T), full, valid);
+}
+
+template <class A>
+__arm_locally_streaming __arm_new("za")
+    __attribute__((noinline)) static void pack_bands_za(typename A::T *dst,
+                                                        const typename A::T *src, long lane_stride,
+                                                        size_t lanes, size_t full, size_t per_band,
+                                                        size_t b0, size_t b1) {
+    constexpr size_t L = A::kTile;
+    for (size_t b = b0; b < b1; b++, dst += per_band) {
+        size_t l0 = b * L, v = l0 < lanes ? (lanes - l0 < L ? lanes - l0 : L) : 0;
+        pack_band_za<A>(dst, v ? src + (long)l0 * lane_stride : src, lane_stride, full, v);
+    }
+}
+
+// Operand bytes that go through ZA: worth a streaming session, not yet DRAM-bound.
+#define PACK_ZA_MIN_BYTES ((size_t)128)
+#define PACK_ZA_MAX_BYTES ((size_t)4 << 20)
+
 // Bands [b0, b1) of an operand with `lanes` lanes (band b is lanes [b*kTile,
 // (b+1)*kTile)) into consecutive bands at dst, which is band b0. Bands past the
 // edge zero-fill without reading src: the base is clamped, so no out-of-bounds
@@ -245,7 +342,19 @@ template <class A>
 static void pack_bands(typename A::T *dst, const typename A::T *src, long lane_stride,
                        long depth_stride, size_t lanes, size_t k, size_t b0, size_t b1) {
     constexpr size_t L = A::kTile, G = A::kGroup, R = A::kRow;
-    size_t per_band = ep_cmul((k + G - 1) / G, R), b = b0;
+    size_t per_band = ep_cmul((k + G - 1) / G, R), full = k / G, b = b0;
+    size_t bytes = ep_cmul(ep_cmul(lanes, k), sizeof(typename A::T));
+    if (depth_stride == 1 && lane_stride != 1 && full > 0 && bytes >= PACK_ZA_MIN_BYTES &&
+        bytes <= PACK_ZA_MAX_BYTES) {
+        pack_bands_za<A>(dst, src, lane_stride, lanes, full, per_band, b0, b1);
+        if (full * G < k) // the partial last depth group
+            for (; b < b1; b++) {
+                size_t l0 = b * L, v = l0 < lanes ? (lanes - l0 < L ? lanes - l0 : L) : 0;
+                pack_scalar<A>(dst + (b - b0) * per_band, v ? src + (long)l0 * lane_stride : src,
+                               lane_stride, 1, k, v, full);
+            }
+        return;
+    }
     if (lane_stride == 1) {
         if ((size_t)depth_stride * sizeof(typename A::T) > 8192)
             b = pack_band_blocks<A, 4>(dst, src, depth_stride, lanes, k, b0, b1);

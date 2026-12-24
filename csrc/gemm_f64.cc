@@ -22,13 +22,9 @@
 // The packing atom: [k, 8] bands of 8 lanes, one depth per group (pack.h).
 using DA = Mopa<double, double>;
 
-// Largest B (n*k*8 bytes) the direct-B path may read unpacked, and the flop
-// count below which it stays on one cluster; see gemm_f32.cc. The budget is well
-// under f32's because an f64 N-tile is 8 lanes, not 32: unpacked B yields 64
-// useful bytes per n*8 stride against f32's 128 per n*4, so an equal footprint
-// costs twice the address span.
+// Largest B (bytes) the direct-B path reads unpacked. Under f32's: the narrower
+// N-tile spans twice the addresses for the same footprint.
 #define SME_F64_DIRECT_B_BYTES ((size_t)4 * 1024 * 1024)
-#define SME_F64_SERIAL_FLOPS ((uint64_t)1 << 22)
 
 // Workers for the dynamic M-chunk claiming; see gemm_f32.cc.
 #define SME_F64_MAX_WORKERS 8
@@ -60,13 +56,11 @@ static int run_core(size_t m, size_t n, size_t k, double *dst, long dst_cs, long
     // Small + row-major B: direct B load (no B pack), light dispatch. See gemm_f32.cc.
 #define PACKA_SMALL(AP, MT0, MT1)                                                                  \
     pack_bands<DA>((AP) + 2 * (MT0) * per_tile, lhs, lhs_rs, lhs_cs, m, k, 2 * (MT0), 2 * (MT1))
-    // Direct-B gate is B's footprint, and the serial gate a flop floor; see
-    // gemm_f32.cc for why.
     size_t b_budget = SME_F64_DIRECT_B_BYTES / sizeof(double);
-    if (rhs_cs == 1 && ep_cmul(n, k) <= b_budget) {
+    if (rhs_cs == 1 && (m_tiles <= 2 || ep_cmul(n, k) <= b_budget)) {
         size_t sc_chunk = 2;
         size_t sc_n = (m_tiles + sc_chunk - 1) / sc_chunk;
-        if (sc_n <= 1 || ep_flops(m, n, k) < SME_F64_SERIAL_FLOPS) {
+        if (sc_n <= 1 || !gemm_spreads<DA>(m, n, k)) {
             double *a_pack =
                 apack_scratch<double>(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(double)));
             if (a_pack) {
@@ -142,12 +136,12 @@ static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_c
 
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    int big = ep_flops(m, n, k) >= (1u << 21);
+    bool spread = gemm_spreads<DA>(m, n, k);
     if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
         GemvRows<double> rows;
         if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<double>)) return -1;
         FloatRows<double, ep_desc_f64> out(dst, dst_rs, n, alpha, beta, read_dst, ep);
-        gemv_packed_run<DA>(out, rows, m, b_pack, k, 2 * n_tiles, 8, big);
+        gemv_packed_run<DA>(out, rows, m, b_pack, k, 2 * n_tiles, 8, gemv_spreads(m, n, k));
         return 0;
     }
 
@@ -160,7 +154,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_c
     // (Mirrors the f32 driver.)
     size_t N_CHUNK = 4;
     size_t nn_chunks = (n_tiles + N_CHUNK - 1) / N_CHUNK;
-    if (n_chunks <= 1 && big && nn_chunks >= 2) {
+    if (n_chunks <= 1 && spread && nn_chunks >= 2) {
         double *a_pack = (double *)malloc(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(double)));
         if (a_pack) {
             PACKA_RANGE(a_pack, 0, m_tiles);
@@ -175,7 +169,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_c
         }
         // malloc failed: fall through to the serial path.
     }
-    if (n_chunks <= 1 || !big) {
+    if (n_chunks <= 1 || !spread) {
         double *a_pack =
             apack_scratch<double>(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(double)));
         if (!a_pack) return -1;

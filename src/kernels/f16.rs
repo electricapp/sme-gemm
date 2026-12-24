@@ -473,7 +473,7 @@ mod fallback_tests {
     use crate::exec::Gemm;
     use half::f16;
 
-    // Straddle the SME worth-it floor (2^18 flops): the small shape must take
+    // Straddle the SME worth-it floor: the small shape must take
     // `gemm_f16`'s scalar arm, the large one its widening-SME arm.
     const SHAPES: &[(usize, usize, usize)] = &[(3, 5, 7), (40, 33, 17), (65, 97, 129)];
 

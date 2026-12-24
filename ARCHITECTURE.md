@@ -60,6 +60,9 @@ follow everywhere:
   are claimed off atomic cursors, so a fast worker takes whatever is ready next
   (§2.4, §2.9).
 
+A call leaves the calling thread only past `gemm_spreads` (`csrc/sme_tile.h`), or
+`gemv_spreads` for a GEMV.
+
 ### 2.2 Flat-M parallelism
 
 When M has too few tiles to split, the f16f16 and b16b16 packed paths
@@ -73,10 +76,8 @@ NEON pack with MOPA issue.
 
 ### 2.3 Small- and large-problem paths
 
-Dispatch and the streaming transition cost a few µs each, so the kernels fork by
-size:
-
-- **Direct-load B** (f32, f64; B under a footprint budget). B is read straight
+- **Direct-load B** (f32, f64; B under a footprint budget, or at most two M-tiles
+  to re-read it for). B is read straight
   from a row-major `rhs` with no pack. It is re-read once per M-tile, so the
   gate is B's footprint (`n*k*elem`), not the flop count: packing is what makes
   a large B's address range contiguous. f64's budget is smaller, its N-tile
@@ -84,17 +85,11 @@ size:
 - **Packed B.** B pre-packed by the caller or built inside the parallel region
   (§2.10); A packed per M-chunk.
 
-Direct-load runs serially below a flop floor and dispatches above it. Its chunks
+When a direct-load call spreads, its chunks
 are claimed off a shared cursor by a pool one worker short of the chunk count,
 so a P worker comes back for the spare instead of the call ending on an E
 worker; below four chunks the pool is the chunk count. Each worker packs the A
 chunk it is about to compute, so the pack overlaps MOPA issue.
-
-The f32 A-pack goes through ZA while A is cache-resident: a vertical ZA load
-writes a tile column and a horizontal store reads a row, so 32 instructions
-transpose a 16×16 block, where the NEON 4×4 transpose is issue-bound at about
-one instruction per float. Once A is DRAM-sized the NEON path's memory-level
-parallelism wins, so the ZA pack is gated on A's footprint.
 
 A C with one N-band (n up to the tile width: 16 lanes for f32, i8 and the
 widening kernels, 8 for f64, 32 for f16f16/b16b16) leaves a super-tile's hi-N
@@ -108,8 +103,8 @@ instantiation. It pays where A is cache-resident and K is deep. Where A streams
 from DRAM the call is bound on reading A, and each A vector feeds one MOPA
 either way.
 
-Rust's `sme_worth_it(m,n,k)` requires `has_sme() && k >= 2` and a flop floor:
-`1<<12` once `m*n >= 8`, `1<<18` below, since a MOPA pays for a whole 32×32 tile
+Rust's `sme_worth_it(m,n,k)` requires `has_sme() && k >= 2` and a flop floor,
+higher for outputs of a few cells, since a MOPA pays for a whole 32×32 tile
 whatever the output shape. The floor applies only where the fallback is
 O(m·n·k). `Packed<T>` and `Q4Weights` would have to unpack their weights first
 (O(n·k) regardless of m), so they dispatch on capability alone.
@@ -159,6 +154,11 @@ row reduction. Cheap nodes (bias, scale, clamp, relu) stay fused. Streaming mode
 has no scatter store, so a dequant into a strided `dst` stores its tile densely
 and copies the cells out.
 
+Nothing in a kernel leaves streaming mode on the common path: helpers it calls are
+streaming-compatible and always inline, what its store does is settled on the core
+(`Combine`), a plain `C = A@B` is its own instantiation, and stores to a C with
+neither stride 1 are out of line.
+
 Vectorizing such a loop with SVE in place is not an option: with ZA live across
 the call, Apple clang 21 aborts with
 `Invalid size request on a scalable vector`, and `noinline` does not avoid it.
@@ -177,14 +177,14 @@ chosen by which stride is 1:
 
 | operand layout           | lanes at each depth | routine                                                           |
 | ------------------------ | ------------------- | ----------------------------------------------------------------- |
-| row-major A, col-major B | strided             | N×N transpose of units: 8×8 of 2 bytes, 4×4 of 4, 2×2 of 8        |
+| row-major A, col-major B | strided             | transpose of units: through ZA while cache-sized, else in NEON    |
 | col-major A, row-major B | contiguous          | copy each depth row (`kGroup` 1) or interleave `kGroup` (ST2/ST4) |
 
 The rules that hold across the layer:
 
 - **Walk the panel depth-outer.** A store that strides one lane-row is a cache
   line, so a lane-outer loop re-walks the whole `k × lanes` panel once per lane.
-- **Two transposes a step.** Each lane's 32 contiguous bytes load together and
+- **Two NEON transposes a step.** Each lane's 32 contiguous bytes load together and
   the two `vtrn` ladders overlap; one alone runs latency-bound over its strided
   loads.
 - **Bands share source lines.** With lanes contiguous a band covers
@@ -355,11 +355,12 @@ single item is long. Block 0's first item per M-chunk packs that chunk of A.
 ### 2.10 B not pre-packed
 
 A call that does not pre-pack B (`matmul_f16`, `gemm_f32`, …) builds B inside
-the parallel region rather than packing it all on the calling thread first. The
+the GEMM rather than packing it all first. The
 f16, bf16, widening and f32 drivers pick one of three schedules:
 
 - **Per-worker columns** (`use_cols`: m ≤ 512, or m ≤ 4096 with ≥ 64 N-tiles and
-  A ≤ 8 MB). The first units pack A by M-chunk; each item then takes a narrow
+  A ≤ 8 MB; and every one-thread call). The first units pack A by M-chunk; each
+  item then takes a narrow
   N-chunk and multiplies it while it is in that worker's cache. At small m a B
   tile meets only a few M-chunks, so a shared panel would cost a cross-core
   (often cross-cluster) round trip per tile for nothing. Each item re-reads all
@@ -578,7 +579,7 @@ per element and accumulator type (`Mopa<T, Acc>` fixes the lanes per vector, the
 ZA tile size and the K values each MOPA folds), the 2×2 super-tile K-loop with
 its live-band variants, the super-tile pair for a C with one N-band (§2.3),
 walkers over a super-tile's ZA rows and columns, and the
-per-thread A-pack scratch (`apack_scratch<T>`). ZA
+per-thread pack buffers (`apack_scratch<T>`, `bpack_scratch<T>`). ZA
 tile numbers travel as template arguments, which are constants by the time an
 instruction needs one (§1), and every helper and per-slice lambda is
 force-inlined, so a kernel built from them is still one streaming function with
@@ -802,8 +803,8 @@ or a GEMV row already in registers.
 
 Every vector op on a slice costs a measurable share of a shallow-K GEMM, so the
 store does no op it can avoid. beta is 1 in nearly every call, and each kernel
-compiles its loop nest both with the `beta * acc` multiply and without it,
-choosing per call (`Scale`): testing beta inside the store instead perturbs its
+compiles its graph store both with the `beta * acc` multiply and without it,
+choosing per call (`QuadOp`, `HalfOp`): testing beta inside the store instead perturbs its
 register allocation. The operand fixed per slice (ROW for a row, COL for a
 column) is a broadcast load (`EpRow::splat`); bf16 broadcasts its bits and
 widens in vector registers, where widening the scalar would take a core register
@@ -873,7 +874,7 @@ regresses the relu store, so bias+activation keeps the in-store add.
 
 | suite                  | count | covers                                                        |
 | ---------------------- | ----- | ------------------------------------------------------------- |
-| `tests/correctness/`   | 147   | dtypes, shapes, layouts, packed/batched, epilogue graphs      |
+| `tests/correctness/`   | 156   | dtypes, shapes, layouts, packed/batched, epilogue graphs      |
 | doctests               | 22    | the documented API examples                                   |
 | `tests/validation.rs`  | 19    | pre-FFI footprint asserts and panic contracts                 |
 | `tests/proptest.rs`    | 17    | randomized shapes/strides/operands against the oracle         |
@@ -881,9 +882,9 @@ regresses the relu store, so bias+activation keeps the in-store add.
 | `tests/guard_page.rs`  | 14    | reads past the declared footprint fault on a `PROT_NONE` page |
 | `tests/concurrency.rs` | 4     | one GEMM from many threads, bit-identical, across branches    |
 
-241 total. `tests/correctness/main.rs` holds the shared oracles and shape
-tables: `SIZES`, and `TAIL_SIZES` for shapes that clear the flop floor and have
-ragged M/N/K tails, where tail-predicate handling is exercised.
+250 total. `tests/correctness/main.rs` holds the shared oracles and shape
+tables: `SIZES`, and `TAIL_SIZES` for ragged M/N/K tails. `spread.rs` covers the
+multi-core drivers; its shapes must clear `gemm_spreads`.
 `PROPTEST_CASES=N` widens the random sweep for a soak run.
 
 The suite should run in debug as well as release: debug enables the flash
@@ -906,7 +907,7 @@ under test, so the harnesses are built to control for them.
 - **Sustained load leaves the machine 5–10% low**, so a headline number follows
   a cooldown. Clock ramp costs the first variant measured ~25%, so a warmup pass
   precedes the first timed round.
-- **Below `SME_MIN_FLOPS` the comparison path is the scalar reference**, so a
+- **Below `sme_worth_it`'s floor the comparison path is the scalar reference**, so a
   ratio measured there reflects the floor rather than the change.
 - **A perturbation that does not fail the tests** can mean the code is dead or
   the probe shape falls below a gate, rather than that the change is safe.

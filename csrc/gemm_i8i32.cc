@@ -126,41 +126,6 @@ void gemm_sme_i8i32_packb(int8_t *b_pack, const int8_t *rhs, size_t n, size_t k,
     pack_bands<I8>(b_pack, rhs, rhs_cs, rhs_rs, n, k, 0, 2 * ((n + 31) / 32));
 }
 
-// Per-thread reusable A-pack scratch. Small/medium GEMMs call repeatedly; a
-// malloc/free per call is a measurable fraction of a tiny problem's time. The
-// buffer grows monotonically and lives for the thread's lifetime (each GCD
-// worker keeps its own, so the parallel path is unaffected).
-static thread_local int8_t *g_apack = NULL;
-static thread_local size_t g_apack_cap = 0;
-static int8_t *apack_scratch(size_t bytes) {
-    if (bytes == 0) bytes = 1; // k==0: return a real (tiny) buffer, not a
-                               // history-dependent NULL on fresh threads
-    if (g_apack_cap < bytes) {
-        free(g_apack);
-        g_apack = (int8_t *)malloc(bytes);
-        g_apack_cap = g_apack ? bytes : 0;
-    }
-    return g_apack;
-}
-
-// Same for the NON-packed entry's B panel, which gemm_sme_i8i32_run builds
-// itself, which is what makes the per-call malloc/free avoidable. Only the
-// calling thread resizes or frees it; the dispatch_apply workers just READ it
-// and finish before the call returns, so handing them a pointer into the
-// owner's TLS is safe.
-static thread_local int8_t *g_bpack = NULL;
-static thread_local size_t g_bpack_cap = 0;
-static int8_t *bpack_scratch(size_t bytes) {
-    if (bytes == 0) bytes = 1; // k==0 / n==0: a real (tiny) buffer, never a
-                               // history-dependent NULL on fresh threads
-    if (g_bpack_cap < bytes) {
-        free(g_bpack);
-        g_bpack = (int8_t *)malloc(bytes);
-        g_bpack_cap = g_bpack ? bytes : 0;
-    }
-    return g_bpack;
-}
-
 // Packed-B i8 GEMM: caller supplies B pre-packed via gemm_sme_i8i32_packb.
 // Only A is packed here -- the quantized-inference pattern.
 template <class Out>
@@ -184,12 +149,12 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
     // run_narrow_rowmajor's M-tile pairing never idles za1/za3.
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    int big = ep_flops(m, n, k) >= (1u << 21);
+    bool spread = gemm_spreads<I8>(m, n, k);
     if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
         GemvRows<int8_t> rows;
-        if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch)) return -1;
+        if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<int8_t>)) return -1;
         gemv_packed_run<I8>(IntRows<I8, Out>(out, dst_rs, n), rows, m, b_pack, k, (n + 15) / 16, 8,
-                            big);
+                            gemv_spreads(m, n, k));
         return 0;
     }
 
@@ -201,7 +166,7 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
     // B (and dq) are read-only and shared. Needs >= 2 chunks to beat serial.
     size_t N_CHUNK = 4;
     size_t nn_chunks = (n_tiles + N_CHUNK - 1) / N_CHUNK;
-    if (n_chunks <= 1 && big && nn_chunks >= 2) {
+    if (n_chunks <= 1 && spread && nn_chunks >= 2) {
         int8_t *a_pack = (int8_t *)malloc(ep_cmul(2 * m_tiles, per_tile));
         if (a_pack) {
             PACKA_RANGE(a_pack, 0, m_tiles);
@@ -216,9 +181,9 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
         }
         // malloc failed: fall through to the serial path.
     }
-    if (n_chunks <= 1 || !big) {
+    if (n_chunks <= 1 || !spread) {
         // Serial: reuse the per-thread scratch (no per-call malloc/free).
-        int8_t *a_pack = apack_scratch(ep_cmul(2 * m_tiles, per_tile));
+        int8_t *a_pack = apack_scratch<int8_t>(ep_cmul(2 * m_tiles, per_tile));
         if (!a_pack) return -1;
         PACKA_RANGE(a_pack, 0, m_tiles);
         if (narrow)
@@ -285,8 +250,7 @@ int gemm_sme_i8i32_run(size_t m, size_t n, size_t k, int32_t *dst, long dst_cs, 
                        const int8_t *lhs, long lhs_cs, long lhs_rs, const int8_t *rhs, long rhs_cs,
                        long rhs_rs) {
     if (m == 0 || n == 0) return 0;
-    // Per-thread reusable B panel: no malloc/free per call (see bpack_scratch).
-    int8_t *b_pack = bpack_scratch(gemm_sme_i8i32_packed_b_elems(n, k));
+    int8_t *b_pack = bpack_scratch<int8_t>(gemm_sme_i8i32_packed_b_elems(n, k));
     if (!b_pack) return -1;
     gemm_sme_i8i32_packb(b_pack, rhs, n, k, rhs_rs, rhs_cs);
     return gemm_sme_i8i32_run_packed(m, n, k, dst, dst_cs, dst_rs, lhs, lhs_cs, lhs_rs, b_pack);

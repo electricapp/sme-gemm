@@ -193,16 +193,11 @@ fn gemm_f32_transposed_b() {
 // paths that read a column-major B. Native 16-bit takes the non-widening
 // kernels' 8x8-transpose pack, f32-accum the widening kernels' transpose-and-zip
 // pack into the pair-interleaved layout; each is a distinct routine.
-//
-// The shape has to clear SME_MIN_FLOPS (2^18) or the whole thing runs the
-// scalar reference and proves nothing. flash_half exercises transposed B too,
-// but only one of its tile configurations clears the floor, and that one missed
-// a deliberate half-vector fault in the widening pack -- hence this direct test.
 /// A (`m x k`) and the same logical B in both layouts: `bt` is `n x k` row-major
 /// (B transposed, so `B[l,j] = bt[j*k+l]`) and `br` is the `k x n` row-major
-/// form. The shape clears `SME_MIN_FLOPS` so the kernels actually run.
+/// form.
 fn transposed_b_operands() -> (usize, usize, usize, Vec<f32>, Vec<f32>, Vec<f32>) {
-    let (m, n, k) = (33usize, 129usize, 257usize); // 1_094_049 >= 2^18
+    let (m, n, k) = (33usize, 129usize, 257usize);
     let mut s = 0x51ed_270b_c0ff_ee01u64;
     let mut rnd = || {
         s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);

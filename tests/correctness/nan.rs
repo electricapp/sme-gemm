@@ -7,7 +7,7 @@ use sme_gemm::matmul_f32;
 fn relu_on_a_nan_accumulator_is_zero() {
     // maxNum(NaN, 0) == 0, which is what Rust's `x.max(0.0)` (the scalar
     // fallback and the `epilogue_map` reference) produces. FMAX would give NaN.
-    let (m, n, k) = (64, 64, 64); // == 2^18 flops: above the SME floor
+    let (m, n, k) = (64, 64, 64);
     let (a, b) = nan_accumulator_operands(m, n, k);
     let mut plain = vec![0.0f32; m * n];
     matmul_f32(&a, &b, &mut plain, m, n, k);

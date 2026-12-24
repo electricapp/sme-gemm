@@ -1,12 +1,6 @@
 //! Batched f16 GEMM (one streaming session for the whole batch) vs a loop of
 //! single GEMMs (one streaming session each). For small per-item shapes the
 //! per-call streaming entry/exit dominates, so batching amortizes it.
-//!
-//! Items below `m*n*k = 2^18` are marked `*`: there the single-GEMM path is
-//! under the flop floor and runs the scalar reference, so that row measures the
-//! floor rather than the cost of batching. Batched has no such floor -- the
-//! whole batch clears it -- which is itself the reason to use it, but the
-//! speedup on those rows is not "streaming entry amortized".
 //!   cargo run --release --example `batched_bench`
 
 use std::time::Instant;
@@ -70,9 +64,8 @@ fn main() {
             }
         };
         let s = best_interleaved(&mut [&mut batched, &mut looped]);
-        let floor = if m * n * k < 1 << 18 { "*" } else { " " };
         println!(
-            "  {:>4}x{:<3}x{:<3} x{:<4}  {:>8.1}us  {:>8.1}us  {:>7.2}x{floor}",
+            "  {:>4}x{:<3}x{:<3} x{:<4}  {:>8.1}us  {:>8.1}us  {:>7.2}x",
             m,
             n,
             k,
@@ -82,6 +75,4 @@ fn main() {
             s[1] / s[0],
         );
     }
-    println!("\n* single-GEMM side is below the 2^18 flop floor (scalar reference),");
-    println!("  so that row measures the floor, not the cost of batching.");
 }
