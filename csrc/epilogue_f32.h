@@ -6,32 +6,22 @@
 
 // --- f32 vectorized op-graph (FMOPA f32 accumulator domain) -----------------
 
-// --- f32 vector transcendentals (exp / log / erf) ---------------------------
+// --- f32 exp / log / erf ------------------------------------------------------
 //
-// Streaming-SVE approximations in f32 working precision, pulled out of line
-// (noinline, like ep_act_call_*) so they never bloat the node loop. Accuracy
-// is a few ULP of f32, but for erf's ~1.5e-7 absolute. exp uses range reduction by ln2 + a degree-5
-// minimax poly; log extracts the f32 exponent via integer bit tricks + a degree-5 poly on the
-// mantissa; erf is Abramowitz-Stegun 7.1.26 (rational, ~1.5e-7 max abs error).
+// A few ULP, but for erf's ~1.5e-7 absolute (Abramowitz-Stegun 7.1.26). Out of line, so
+// they do not bloat the node loop.
 
 // exp(x) ~= 2^k * P(r), x = k*ln2 + r, |r| <= ln2/2.
 static inline svfloat32_t ep_exp_f32(svbool_t p32, svfloat32_t x) __arm_streaming {
-    // exp is finite up to ln(FLT_MAX) = 88.72284; above that the true result is
-    // +inf. Mask that region (on the original x) and force +inf afterwards,
-    // rather than saturating to a large finite value early: clamping at 88.0
-    // instead loses up to ~2x in (88, 88.72] and never reaches inf. Clamp the
-    // poly argument to the finite range to keep the reduction well-conditioned.
+    // +inf above ln(FLT_MAX), masked on the original x; clamping early would lose up to 2x
+    // just below it.
     svbool_t over = svcmpgt_n_f32(p32, x, 88.72283905f);
     // Below the low clamp the true result has underflowed to ~0; the -88 clamp
     // alone would pin every such input to exp(-88) ~= 6e-39, so mask x < -88 to
     // 0.0 afterwards (matching scalar expf, which underflows large-negative x to
     // 0). Symmetric to the `over` -> +inf select. Also yields exp(-inf) = 0.
     svbool_t under = svcmplt_n_f32(p32, x, -88.0f);
-    // NaN is neither over nor under, so it survives the clamp below into the
-    // range reduction, where FCVTZS(NaN) -> 0 makes the 2^k assembly produce a
-    // finite scale. Capture NaN now and force it back at the end, matching
-    // scalar expf and the ep_log NaN guard. (The clamp uses svmax/svmin = Arm
-    // FMAX/FMIN, which PROPAGATE NaN -- not maxNum -- so it cannot quiet it.)
+    // NaN would survive the clamp, then turn finite in the 2^k assembly: put it back last.
     svbool_t isnan = svcmpne_f32(p32, x, x); // NaN is the only value != itself
     x = svmin_n_f32_x(p32, svmax_n_f32_x(p32, x, -88.0f), 88.72283905f);
     const float LOG2E = 1.4426950408889634f;
@@ -67,11 +57,8 @@ static inline svfloat32_t ep_exp_f32(svbool_t p32, svfloat32_t x) __arm_streamin
 
 // log(x) ~= e*ln2 + poly(m), x = 2^e * m, m in [sqrt(1/2), sqrt(2)).
 static inline svfloat32_t ep_log_f32(svbool_t p32, svfloat32_t x) __arm_streaming {
-    // Domain guards (computed on the original x): log(x<0) = NaN, log(0) = -inf,
-    // log(+inf) = +inf, log(NaN) = NaN. Without these the bit-tricks below return
-    // finite garbage (e.g. the sign bit lands in the exponent field, or +inf/NaN
-    // decode to a finite ~88.7) -- a real bug for an all-zero / overflowed
-    // accumulator row with a .log() epilogue, and one that diverged from libm.
+    // log(x<0) = NaN, log(0) = -inf, log(inf) = inf, log(NaN) = NaN: the bit tricks below
+    // return finite garbage for all four.
     svbool_t neg = svcmplt_n_f32(p32, x, 0.0f);
     svbool_t zero = svcmpeq_n_f32(p32, x, 0.0f);
     svbool_t posinf = svcmpeq_f32(p32, x, svreinterpret_f32_u32(svdup_n_u32(0x7f800000u)));
@@ -176,11 +163,8 @@ static inline svfloat32_t ep_tanh_f32(svbool_t p32, svfloat32_t x) __arm_streami
     return svdiv_f32_x(p32, m, svadd_n_f32_x(p32, m, 2.0f));
 }
 
-// GELU/SiLU/TANH/SIGMOID + the transcendental Group-B activations +
-// the divide/sqrt Group-A activations, all pulled out of line (mirrors the f16
-// split): this is what bloats the epilogue past the inliner, so keeping it here
-// lets the common add/mul/relu node path inline cleanly into the node-major tile
-// loops. `alpha` is the LEAKY_RELU/ELU parameter (ignored by other kinds).
+// Every activation but relu, out of line (see epilogue_f16.h). `alpha` is LEAKY_RELU's
+// and ELU's parameter.
 __attribute__((noinline)) static svfloat32_t ep_act_call_f32(svbool_t p32, svfloat32_t x, int act,
                                                              float alpha) __arm_streaming {
     if (act == EP_ACT_GELU) { // 0.5x(1 + tanh(t)) = x * sigmoid(2t)

@@ -1,94 +1,13 @@
-// Fused GEMM epilogue: an ordered op-graph applied to the accumulator slice
-// while it is still live in streaming-SVE registers, between the ZA read and the
-// store to C. This deletes the separate post-pass over C that bias/activation
-// would otherwise cost (a full extra streaming of the output in the memory-
-// bound regimes).
+// Fused GEMM epilogue: an ordered op-graph applied to the accumulator while it is
+// still in registers, between the ZA read and the store to C:
+//   x <- beta*(A@B);  for node in nodes: x <- node(x);  [x <- alpha*C + x if read_dst]
 //
-// The epilogue is an ORDERED LIST OF NODES (EpNode), the runtime analog of a
-// CUTLASS epilogue visitor tree. The running value x starts as the post-beta
-// accumulator the store already computes; each node mutates x in sequence:
-//   x <- beta*(A@B)
-//   for node in nodes: x <- node(x)
-//   [x <- alpha*C + x  if read_dst]
+// NULL or n_nodes == 0 is no epilogue. Operands are in C's type, except that i8/i16
+// dequant works in f32 throughout and bf16 computes in f32 and rounds once. na_run
+// (neon_act.h) usually takes a trailing gelu/silu/tanh/sigmoid off the graph.
 //
-// The descriptor is passed by const pointer; NULL (or n_nodes==0) means "no
-// epilogue" and the kernel takes its original fast path unchanged. For f16/bf16
-// the row/col/tensor operands are in T (f16/bf16); for the i8 dequant path
-// everything is f32 (post-dequant domain). ACT reuses the activation menu
-// (ReLU exact; the transcendental kinds to a few ULP of the compute type). A
-// trailing GELU/SiLU/tanh/sigmoid usually never reaches the kernel: na_run
-// (neon_act.h) takes it off the graph and runs it over the stored output.
-// The bf16 GEMM accumulates in bf16 (B16B16 MOPA) but its fused EPILOGUE runs
-// the entire op-graph in f32 (upcast acc + operands, compute, round to bf16),
-// so bf16 has the SAME full op set as f16/f32 (incl. div/sqrt/transcendentals).
-//
-// =============================================================================
-// NAVIGABILITY MAP: what lives where across epilogue*.h
-// =============================================================================
-//
-// CONCEPT. This file is the op-graph INTERPRETER that every gemm_*.cc kernel
-// includes. The Rust side (src/epilogue/mod.rs) builds an array of EpNode and hands
-// it across FFI in an ep_desc{16,_f32,_f64}. At the ZA->C store, the kernel reads
-// the live accumulator slice into registers and walks the node list, mutating the
-// running value x in order, then stores. No separate pass over C.
-//
-// EpNode FIELDS (one op-graph node; layout mirrored in Rust #[repr(C)]):
-//   op     - enum ep_op: which operation (see enum below)
-//   aux    - for EP_OP_ACT, the activation kind (enum ep_act); else unused
-//   scalar - f32 operand for the *_SCALAR ops; also the alpha for LEAKY_RELU/ELU
-//   ptr    - operand base for ROW/COL/TENSOR ops (T* for f16/bf16, f32* for the
-//            i8/i16 dequant domain); NULL for scalar/act ops
-//   ld     - row stride (in elements) for the TENSOR ops; 0 means "n" but Rust's
-//            resolve_nodes already rewrites 0->n before the call
-//
-// OP-ENCODING per kind (how op/aux/scalar/ptr/ld are read):
-//   *_SCALAR (add/mul/sub/div/max/min)  -> uses `scalar`,           ptr/ld unused
-//   *_ROW    (per-M operand, length m)  -> reads ptr[i]   (row i),  scalar/ld unused
-//   *_COL    (per-N operand, length n)  -> reads ptr[j]   (col j),  scalar/ld unused
-//   *_TENSOR (full m*n, row-major)      -> reads ptr[i*ld + j],     scalar unused
-//   EP_OP_ACT                           -> act = aux (enum ep_act); scalar = alpha
-//                                          for LEAKY_RELU/ELU, else ignored
-//
-// FUNCTION FAMILIES (per dtype: f16, bf16, f32, f64; + the i8/i16 dequant path):
-//
-//   ep_apply_nodes_scalar_{f16,bf16,f32,f64}(nodes, n, x, i, j) -> scalar
-//       Walk the whole graph for ONE cell, in scalar f32 (f64 for the f64 path).
-//       Used by the strided / general / col-major-with-TENSOR store paths where a
-//       vectorized slice is not available.
-//
-//   ep_store_rowmajor<E> / ep_store_colmajor<E> / ep_store_row<E>   (epilogue_tile.h)
-//       The NODE-MAJOR register-resident store of every kernel, the integer
-//       ones' dequantized f32 included:
-//       read a block of 4 rows or columns of the live ZA tile into Z registers,
-//       dispatch each op-graph node ONCE across the block (invariant operands
-//       hoisted), and store. Dispatching per slice instead, through an
-//       out-of-line node loop, costs ~ms on large outputs. One template over the
-//       stored element type and the slice orientation; EpRow<E> holds what
-//       differs. A column store takes an EpColGraph, which cannot hold a TENSOR
-//       node: a TENSOR read down a column is a strided gather, so those graphs
-//       take the scalar path.
-//
-// TRANSCENDENTAL HELPERS (streaming-SVE, NO libm; libm is not callable from a
-// streaming region). Each is a vectorized polynomial/range-reduction approx:
-//   ep_exp_f32 / ep_log_f32 / ep_erf_f32   (+ _f64 variants, + ep_softplus/ep_tanh)
-//       Used to build the Group-B activations (exp/log/elu/selu/softplus/mish/
-//       gelu_exact) and GELU/SiLU/sigmoid in-register. The f16 path upcasts to f32
-//       and reuses these (forward-declared near the top, defined in the f32
-//       section). The exact (libm) versions ep_act_scalar* are used by the
-//       strided / col-major-TENSOR fallback store arms; those arms DO run inside
-//       the streaming region, so each libm call pays a compiler-inserted
-//       SMSTOP/SMSTART round trip (ABI-correct but not free -- see the scalar
-//       evaluator section header). They are reserved for those rare paths where
-//       accuracy beats speed; never route a hot store through them.
-//
-// FILES. This header holds the enums, EpNode/ep_desc* structs and the shared
-// macros; the evaluators live in the parts it includes at the bottom:
-//   epilogue_scalar.h  ep_act_scalar*, ep_apply_nodes_scalar_*
-//   epilogue_f16.h     ep_*_f16
-//   epilogue_f32.h     ep_*_f32; the vector transcendentals live here
-//   epilogue_f64.h     ep_*_f64
-//   epilogue_tile.h    the node-major row and column store, over all four
-// =============================================================================
+// Parts, included at the bottom: epilogue_scalar.h (one cell, libm), epilogue_f16.h /
+// _f32.h / _f64.h (vector activations), epilogue_tile.h (the row and column stores).
 
 #ifndef SME_GEMM_EPILOGUE_H
 #define SME_GEMM_EPILOGUE_H
@@ -101,11 +20,7 @@
 typedef __fp16 ep_f16;
 typedef __bf16 ep_bf16;
 
-// Saturating m*n*k flop estimate, used by every kernel's parallel/serial and
-// pack-strategy thresholds. The Rust side validates that C covers m*n (so
-// (uint64_t)m*n cannot overflow a real call), but the *k step still can for
-// absurd (unallocatable) shapes -- saturate it to UINT64_MAX rather than wrap,
-// so a huge problem can never misclassify as "small" and take a serial path.
+// m*n*k, saturating: an overflowing shape must not read as small.
 static inline uint64_t ep_flops(size_t m, size_t n, size_t k) {
     uint64_t mn = (uint64_t)m * (uint64_t)n;
     if (k != 0 && mn > UINT64_MAX / (uint64_t)k) {
@@ -114,14 +29,8 @@ static inline uint64_t ep_flops(size_t m, size_t n, size_t k) {
     return mn * (uint64_t)k;
 }
 
-// a*b, or SIZE_MAX on overflow. Used for heap-allocation sizes: SIZE_MAX makes
-// the following malloc/calloc/apack_scratch/xmalloc return NULL, which every
-// alloc site already treats as OOM (the kernel returns its error code and the
-// Rust wrapper falls back) -- no extra branch needed. Defense in depth: a
-// Rust-validated call cannot reach an overflowing product (the operand slices
-// bound m*k / k*n below isize::MAX), but a direct C-FFI caller that bypasses
-// validation could. Nest for products of more than two factors. Always inline: a
-// plain call from a kernel would switch modes.
+// a*b, or SIZE_MAX on overflow, which makes the allocation it sizes fail. Nest for more
+// factors. Always inline: a plain call from a kernel would switch modes.
 __attribute__((always_inline)) static inline size_t
 ep_cmul(size_t a, size_t b) __arm_streaming_compatible {
     size_t r;
@@ -200,12 +109,9 @@ enum ep_op {
     ((op) == EP_OP_ADD_TENSOR || (op) == EP_OP_MUL_TENSOR || (op) == EP_OP_SUB_TENSOR ||       \
      (op) == EP_OP_DIV_TENSOR || (op) == EP_OP_MAX_TENSOR || (op) == EP_OP_MIN_TENSOR)
 
-// One epilogue op-graph node. Layout mirrored exactly in Rust (#[repr(C)]).
-//   op:     enum ep_op
-//   aux:    activation kind for EP_OP_ACT, else unused
-//   scalar: f32 operand for *_SCALAR ops (already in the real/native domain)
-//   ptr:    operand base for ROW/COL/TENSOR ops (T* for f16/bf16, f32* for i8)
-//   ld:     row stride (elements) for TENSOR ops
+// One op-graph node; layout mirrored in Rust (#[repr(C)]).
+//   scalar: operand of *_SCALAR ops, and alpha for LEAKY_RELU / ELU
+//   ptr:    operand of ROW (ptr[i]), COL (ptr[j]) and TENSOR (ptr[i*ld + j]) ops
 typedef struct {
     uint32_t op;
     uint32_t aux;

@@ -1,9 +1,5 @@
-// SME i16 GEMM driver (Apple M5+, FEAT_SME_I16I64, SMOPA i16*i16 -> i64).
-// SMOPA accumulates 4 K-values per instruction into a 64-bit accumulator:
-// ZA64[i,j] += sum_{s=0..3} A[i,4p+s]*B[4p+s,j]. The 32-lane i16 operand packs
-// 8 rows x 4 K-slices, panels are [ceil(K/4), 32] 4-way interleaved, and a
-// 16x16 super-tile is four 8x8 i64 ZA quadrants. Output is raw i64 or, with a
-// dequant descriptor, f32; the kernels shared with i8 are in gemm_int.h.
+// i16 GEMM drivers (M5+): raw i64, or f32 through a dequant descriptor. Panels are
+// [ceil(K/4), 32], 4-way interleaved.
 
 #include "sme_gemm_api.h"
 
@@ -60,12 +56,7 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
         return 0;
     }
 
-    // Flat-M (few M-tiles) but large/wide: M is the only M-chunk axis, so the
-    // M-parallel scheme below would run this on ONE cluster -- exactly the
-    // quantized small-m shape (n/k large). Parallelize over N
-    // instead: pack all of A once (cheap; m_tiles small) into a shared buffer and
-    // hand N-tile chunks to both clusters. C columns are disjoint per chunk; A and
-    // B (and dq) are read-only and shared. Needs >= 2 chunks to beat serial.
+    // One M-chunk but wide: split N instead, A packed once and shared.
     size_t N_CHUNK = 4;
     size_t nn_chunks = (n_tiles + N_CHUNK - 1) / N_CHUNK;
     if (n_chunks <= 1 && spread && nn_chunks >= 2) {

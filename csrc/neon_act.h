@@ -1,15 +1,6 @@
-// Trailing transcendental activations, applied in NEON after the streaming kernel
-// returns.
-//
-// Inside a streaming region gelu/silu/sigmoid/tanh cost ~2.5 ns an output on M5
-// (streaming ALU throughput is tuned for MOPA, not polynomial chains), more than
-// the whole GEMM at small K: a 1x1536x384 Q4 GEMV takes 3.0 us plain and 6.9 us with
-// a fused gelu. Every core has its own NEON units, so a pass over the finished
-// output is far cheaper. It computes on the stored value, which is what a last node
-// sees anyway. Cheap ops (bias, scale, clamp, relu) stay fused in the kernel.
-//
-// Kernels reach this through na_run, which hands the kernel the graph without its
-// last node and then runs that node: neither half can happen without the other.
+// Trailing gelu/silu/sigmoid/tanh as a NEON pass over the finished output: in a streaming
+// store they cost more than a small GEMM. na_run hands the kernel the graph without that
+// node, then runs it, so neither half happens without the other.
 #ifndef SME_GEMM_NEON_ACT_H
 #define SME_GEMM_NEON_ACT_H
 

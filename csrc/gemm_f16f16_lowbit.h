@@ -1,21 +1,12 @@
-// 1- and 2-bit weights on the f16 MOPA path: C(f16) = A(f16) @ dequant(B), B
-// resident in gemm_q2.cc's band-major layout. Included at the end of
-// gemm_f16f16.cc for its `f16` typedef and gemm_half.h's run_panels.
+// 1- and 2-bit weights on the f16 MOPA path. Included at the end of gemm_f16f16.cc.
 //
-// Each N-block of B is unpacked into [k][32] f16 panels in a ring slot and shared
-// by every M-chunk (run_panels), so the products are the eager dequant plus the
-// dense f16 GEMM: a 1-bit weight is its scale, sign flipped where the bit is
-// clear (exact), a 2-bit one f16(scale * codebook[code]), rounded once. The
-// unpack is NEON, off the SME unit the GEMM keeps busy, and stores with STNP so
-// the unit's first read of a panel line has no core to wait on (neon_act.h).
+// Each N-block of B unpacks into f16 panels in a ring slot (run_panels), so the result
+// is the eager dequant plus the dense GEMM. The unpack is NEON, stored with STNP.
 //
-// The layout (gemm_q2.cc): bands of LB_BAND = 64 columns, a band's codes for
-// each quad of depths in 32 bytes (1-bit: column c's four signs in nibble c, low
-// nibble first, depth 4q+i at bit i, set for +scale) or 64 (2-bit: byte c holds
-// column c's four codes, depth 4q+i at bits 2i), k padded to a multiple of 16.
-// Scales are [band][nbk][64] f16, column c of a block's 64 at
-// 32(c/32) + 2(c%16) + (c%32)/16, so one VLD2 of a tile's 32 deinterleaves them
-// into columns 0-7 and 16-23, the next into 8-15 and 24-31.
+// Layout (gemm_q2.cc): bands of LB_BAND = 64 columns; per quad of depths 32 bytes (1-bit:
+// nibble c, low first, depth 4q+i at bit i, set for +scale) or 64 (2-bit: byte c, depth
+// 4q+i at bits 2i); k padded to 16. Scales are [band][nbk][64] f16, column c at
+// 32(c/32) + 2(c%16) + (c%32)/16.
 #ifndef SME_GEMM_F16F16_LOWBIT_H
 #define SME_GEMM_F16F16_LOWBIT_H
 

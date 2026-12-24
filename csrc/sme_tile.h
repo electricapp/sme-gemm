@@ -1,13 +1,8 @@
-// Compile-time building blocks for the SME kernels: per-dtype MOPA atoms, the
-// 2x2 super-tile K-loop, and walkers over a super-tile's ZA slices. Everything
-// here is a template or always_inline, so a kernel built from it is still one
-// streaming function: ZA tile numbers reach their instructions as template
-// arguments (they must be immediates), and no helper becomes a call with ZA live.
-//
-// Kernels pass per-slice work to the walkers as lambdas, which must inline too:
+// Building blocks for the SME kernels. Everything is a template or always inline: tile
+// numbers must be immediates, and no helper may become a call with ZA live. Per-slice
+// work passed to the walkers must inline too:
 //   [&] [[gnu::always_inline]] (auto zl, auto zh, uint32_t s, size_t r)
 //       __arm_streaming __arm_in("za") { ... za_row<zl, float>(s) ... }
-// zl/zh are Tile<Z> values, usable wherever a tile number is.
 #ifndef SME_GEMM_SME_TILE_H
 #define SME_GEMM_SME_TILE_H
 
@@ -181,11 +176,8 @@ SME_INLINE void za_ld_row(uint32_t s, svbool_t p, const Acc *x) __arm_streaming 
 
 // --- the 2x2 super-tile ------------------------------------------------------
 //
-// ZA tile 2*i + j accumulates A band i against B band j, so a super-tile is
-// 2*kTile square. HiM / HiN say whether the hi-M / hi-N band holds data: when
-// one is all pad (a narrow edge) its two tiles are dead and their MOPAs are
-// dropped at compile time. Stores read ZA through the mr/nc predicates, so they
-// never see the dead tiles.
+// ZA tile 2*i + j accumulates A band i against B band j. HiM / HiN: whether the hi band
+// holds data; if not, its MOPAs drop out at compile time.
 template <class A, bool HiM, bool HiN>
 SME_INLINE void quad_mopa(svbool_t p, Vec<typename A::T> al, Vec<typename A::T> ah,
                           Vec<typename A::T> bl,
@@ -266,13 +258,9 @@ SME_INLINE void quad_accumulate(size_t kd, const T *al, const T *ah, const T *bl
 
 // --- a super-tile pair against one N-band --------------------------------------
 //
-// When C has a single N-band (n <= kTile), a super-tile's hi-N tiles are pad,
-// and two live tiles cannot keep the MOPA unit busy (each accumulator's MOPAs
-// wait on the last). Two super-tiles of M then share the band: the first in
-// tiles 0 / 2 as usual, the second in 1 / 3, which is a super-tile with its
-// tiles numbered t ^ 1. Each tile sums the same depths in the same order as a
-// lone super-tile. Hi1 says whether the second's hi-M band holds data; the
-// first's always does, since a second exists.
+// With one N-band (n <= kTile) two live tiles cannot keep the MOPA unit busy, so two
+// super-tiles share the band: tiles 0 / 2 and 1 / 3 (t ^ 1). Hi1: whether the second's
+// hi-M band holds data.
 template <class A, bool Hi1, int U, class T>
 SME_INLINE void pair_kloop(size_t &d, size_t kd, const T *a0l, const T *a0h, const T *a1l,
                            const T *a1h, const T *b) __arm_streaming __arm_inout("za") {
@@ -406,11 +394,9 @@ SME_INLINE size_t quad_nc_blk(size_t budget, size_t n_tiles) __arm_streaming_com
     return (n_tiles + blocks - 1) / blocks;
 }
 
-// Walk the live slices of a super-tile with T-row tiles. quad_rows visits output
-// rows [0, mr): f(lo-N tile, hi-N tile, slice, row), rows below T in tiles 0/1
-// and the rest in 2/3. quad_cols visits columns [0, nc): f(lo-M tile, hi-M tile,
-// slice, col), columns below T in tiles 0/2 and the rest in 1/3. With X = 1
-// every tile number is t ^ 1: the second super-tile of a pair.
+// Walk a super-tile's live slices. quad_rows: f(lo-N tile, hi-N tile, slice, row);
+// quad_cols: f(lo-M tile, hi-M tile, slice, col). X = 1 is the second super-tile of a
+// pair (t ^ 1).
 template <size_t T, int X = 0, class F>
 SME_INLINE void quad_rows(size_t mr, F &&f) __arm_streaming __arm_in("za") {
     for (size_t r = 0; r < (mr < T ? mr : T); r++)
@@ -453,11 +439,8 @@ SME_RARE_STORE void quad_store_strided(Acc *cell, long dst_cs, long dst_rs, size
             cell[(long)r * dst_rs + (long)c * dst_cs] = scratch[r * 2 * W + c];
 }
 
-// The raw store of a super-tile's live mr x nc corner at (m0, n0): straight from
-// ZA to C in column slices for col-major C and row slices for row-major C, or
-// through a scratch for any other strides. RowMajor skips the layout test. The
-// hi band's base is clamped when the band is empty, so no pointer past C is
-// formed.
+// Store the live mr x nc corner at (m0, n0) straight from ZA. RowMajor skips the layout
+// test. An empty hi band's base is clamped, so no pointer past C is formed.
 template <bool RowMajor = false, int X = 0, class Acc>
 SME_INLINE void quad_store_raw(Acc *dst, long dst_cs, long dst_rs, size_t m0, size_t n0, size_t mr,
                                size_t nc) __arm_streaming __arm_in("za") {
@@ -489,12 +472,8 @@ SME_INLINE void quad_store_raw(Acc *dst, long dst_cs, long dst_rs, size_t m0, si
     }
 }
 
-// Loads `bytes` bytes at p, four vectors at a time, and drops the result. An
-// operand's lines are usually fresh from the calling core, and the unit's first
-// read of each waits on that core (~0.15 us over 768 bytes, ~0.37 us over 3 KB when
-// met one by one inside a loop); loading them all up front overlaps the waits. The
-// last load is predicated to the end. The library's own producers store with STNP
-// (neon_act.h), which leaves nothing to wait on.
+// Load `bytes` bytes at p and drop them: the unit waits on each line the core has just
+// written, and loading them up front overlaps the waits.
 SME_INLINE void sme_touch(const void *p, size_t bytes) __arm_streaming {
     for (uint64_t o = 0; o < (uint64_t)bytes; o += 4 * svcntb())
         __asm__ volatile(

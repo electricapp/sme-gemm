@@ -1,11 +1,6 @@
-// The integer MOPA kernels as one template over the element type: i8 x i8 -> i32
-// (16x16 ZA32 tiles) and i16 x i16 -> i64 (8x8 ZA64 tiles), each SMOPA folding
-// four K values into one accumulator, so panels are [ceil(K/4), 64 bytes] 4-way
-// interleaved. The output is the raw accumulator or, through a dequant
-// descriptor, f32 = nodes(scale * acc) computed in-register at the store.
-// Included by gemm_i8i32.cc and gemm_i16i64.cc, which instantiate it under their
-// own target features and keep the GEMV and dtype-specific paths. Packing is
-// pack.h's, over the same atom.
+// The integer MOPA kernels, i8 -> i32 and i16 -> i64. An SMOPA folds four K values, so
+// panels are 4-way interleaved. Output is the raw accumulator or, through a dequant
+// descriptor, f32. Included by gemm_i8i32.cc and gemm_i16i64.cc.
 #ifndef SME_GEMM_INT_H
 #define SME_GEMM_INT_H
 
@@ -176,11 +171,7 @@ SME_INLINE void int_store(DequantOut o, long dst_cs, long dst_rs, size_t m0, siz
     dq_store<A, RowMajor>(o.c, dst_cs, dst_rs, m0, n0, mr, nc, o.dq);
 }
 
-// The packed kernel: [nt_lo, nt_hi) is the N-tile sub-range this invocation
-// owns -- (0, n_tiles) for the whole problem, or a slice for the N-parallel
-// paths -- and b_pack points at super-tile nt_lo's bands. Super-tiles are
-// independent (zero, accumulate, store), so any chunk granularity is safe; the
-// dequant store writes disjoint columns.
+// M-tiles [mt_lo, mt_hi) by N-tiles [nt_lo, nt_hi); b_pack points at tile nt_lo.
 template <class T, class Out>
 __arm_locally_streaming __arm_new("za") static void run_streaming(Out out, long dst_cs, long dst_rs,
                                                                   const T *a_pack, const T *b_pack,

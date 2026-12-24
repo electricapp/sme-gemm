@@ -1,16 +1,9 @@
-// f16 Q4 path: C(f16) = A(f16) @ dequant(B), B kept 4-bit resident.
-// Included at the end of gemm_f16f16.cc for its `f16` typedef and gemm_half.h's
-// dense kernels (run_panels, apack_scratch); the bf16 twin is gemm_b16b16_q4.h.
+// f16 Q4: C = A @ dequant(B), B kept 4-bit. Included at the end of gemm_f16f16.cc; the
+// bf16 twin is gemm_b16b16_q4.h.
 //
-// B is resident band-major: bands of Q4_BAND = 128 columns, and for each depth a
-// band holds 64 bytes of nibbles, column c of the band at nibble c (two a byte,
-// low first). One 64-byte load and one LUTI4 x4 give one depth of the band's
-// four 32-column tiles, so the GEMV multiplies all four by a single A value with
-// the indexed FMLA, and the MOPA path unpacks a row of four panels at once.
-// Scales (and mins) are [band][ceil(k/block)][128] f16, one per (column,
-// K-block). `bshift` is log2 of the K-block size (5 => 32, the Q4_0/Q4_1
-// default). `mins` is NULL for the scale-only form (Q4_0), else the matching
-// offsets of the affine form (Q4_1 / llama.cpp *_1): w = scale*code + min.
+// Layout: bands of Q4_BAND = 128 columns; per depth 64 bytes of nibbles, column c at
+// nibble c, low first. Scales and mins are [band][ceil(k/block)][128] f16; `bshift` is
+// log2(block). mins is NULL for w = scale*code (Q4_0), else w = scale*code + min (Q4_1).
 #ifndef SME_GEMM_F16F16_Q4_H
 #define SME_GEMM_F16F16_Q4_H
 
@@ -116,13 +109,9 @@ static int run_q4_panels(f16 *dst, const f16 *a, const uint8_t *nibbles, const f
                       });
 }
 
-// Small-m Q4 GEMV. Per depth and band, one LUTI4 expands the band's four tiles
-// and one indexed FMLA per row multiplies them by that row's A value, lane i of
-// a 16-byte replicated load of A -- no broadcast of A is ever built, and the
-// indexed form issues at twice the tuple-by-tuple rate (0.24 vs 0.48 ns on M5).
-// Raw codes accumulate per K-block in groups 0-3 and 8-11; at each block edge one
-// tuple FMLA folds acc*scale (+min*sum(A)) into the totals 4 above, and one
-// ZERO {za0-3.d} clears the block sums (group w lies in ZA64 tile w%8).
+// Small-m GEMV: per depth and band one LUTI4 and one lane-indexed FMLA per row. Codes
+// accumulate per K-block in groups 0-3 and 8-11; a block edge folds acc*scale
+// (+ min*sum(A)) into the totals 4 above and clears the sums (group w is in ZA64 tile w%8).
 #define Q4_ACC(q) ((uint32_t)((q) < 4 ? (q) : (q) + 4))
 // Up to here the GEMV beats the MOPA path, whose panel unpack costs as much SME
 // time as a 32-row M-tile (measured 1.45x at m=5, 1.06x at 7, 0.96x at 8).
@@ -145,20 +134,11 @@ static int run_q4_panels(f16 *dst, const f16 *a, const uint8_t *nibbles, const f
         }                                                                                          \
     } while (0)
 
-// One row. The K-block sums are double-buffered: block b accumulates in sum
-// set b%2, and its fold into the totals runs one 8-deep step into block b+1.
-// Reading a ZA group waits for every FMLA into it to retire, so a fold right
-// after a block's last FMLAs stalled the unit (16-21% of a GEMV on M5, about
-// half of which this hides). ZA's eight tiles (group w lies in ZA64 tile w%8,
-// the unit ZERO clears) bound a pass:
-//   - up to 3 bands with odd depths in a second sum group per band, so a step
-//     has twice the independent FMLA chains (3 alone do not cover the latency):
-//     totals {0, 8, 1} (tiles 0-1); set s, band j: groups 2+3s+j (even depths)
-//     and 2+3s+j+8 (odd) (tiles 2-4 / 5-7);
-//   - 4 bands, one sum group each: totals {0, 8, 1, 9} (tiles 0-1); set s, band
-//     j: group 2+2s+(j&1)+8(j>>1) (tiles 2-3 / 4-5).
-// Band counts that are a multiple of 4 run in passes of 4, others in balanced
-// passes of up to 3: on M5 the faster of the two for every shape measured.
+// One row. Reading a ZA group waits for its FMLAs, so block sums alternate between two
+// sets and a block folds one step into the next. ZA's eight tiles bound a pass:
+//   3 bands: totals {0, 8, 1}; set s, band j: 2+3s+j (even depths), +8 (odd)
+//   4 bands: totals {0, 8, 1, 9}; set s, band j: 2+2s+(j&1)+8(j>>1)
+// Multiples of 4 bands run in passes of 4, others in passes of up to 3.
 static inline size_t q4_gemv1_per(size_t nbands) {
     size_t cap = nbands % 4 ? 3 : 4, passes = (nbands + cap - 1) / cap;
     return (nbands + passes - 1) / passes;
@@ -450,11 +430,8 @@ int gemm_sme_f16f16_q4_single(size_t m, size_t n, size_t k) {
     return m <= Q4_GEMV_MAXR && q4_gemv_single(m, n, k);
 }
 
-// Q4 GEMM: C(f16) = A(f16) @ dequant(B), B 4-bit resident band-major (see the
-// top of this file); f16 exists only one N-block panel at a time on the MOPA
-// path. `block` is the K-block size (power of two; 32 = Q4_0/Q4_1). `ep` is the
-// fused f16 op-graph applied in-register at the store, or NULL. `chain` (or
-// NULL) holds the progress hooks of a chained call, which runs as one call.
+// `block` is the K-block size, a power of two. `chain` (or NULL) holds the progress hooks
+// of a chained call, which runs as one call.
 static int q4_core(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *lhs,
                    const uint8_t *nibbles, const uint16_t *scales, const uint16_t *mins,
                    size_t block, const ep_desc16 *ep, const q4_chain *chain) {

@@ -1,8 +1,5 @@
-// Every function the kernels export, with C linkage: src/ffi.rs calls them by
-// these names. Each .cc includes this header first, so the declaration here is
-// the first one each definition meets and gives it C linkage; a definition
-// whose signature drifts from its line here becomes a separate C++ overload and
-// fails to link. Grouped by defining file.
+// Every exported kernel, with C linkage, grouped by file. Each .cc includes this first: a
+// definition that drifts from its line here becomes a C++ overload and fails to link.
 #ifndef SME_GEMM_API_H
 #define SME_GEMM_API_H
 
@@ -19,14 +16,10 @@ void attn_softmax_rows_f32(float *c, size_t m, size_t n, long rs, const float *r
 void attn_flash_block_f32(float *s, size_t m, size_t bj, long s_rs, float *o, size_t dv, long o_rs,
                           float *row_max, float *row_sum);
 void attn_flash_finish_f32(float *o, size_t m, size_t dv, long o_rs, const float *row_sum);
-// Half-precision flash steps. The score block `s` is f16/bf16 (as the GEMM
-// wrote it) but every softmax statistic is f32, and the output accumulates in
-// f32 across key blocks -- so a block is three calls:
+// Flash steps for f16/bf16 scores; statistics and the output accumulate in f32.
 //   _block  : s <- exp(scale*s - m_new), update row_max/row_sum, emit `corr`
-//             (the scale is applied here, in f32, not folded into the GEMM's
-//             half-precision beta)
-//   _accum  : acc <- corr*acc + t     (t is the f16/bf16 P @ V_block product)
-//   _finish : out <- acc / row_sum    (back down to f16/bf16)
+//   _accum  : acc <- corr*acc + t, t the P @ V_block product
+//   _finish : out <- acc / row_sum
 void attn_flash_block_f16(__fp16 *s, size_t m, size_t bj, long s_rs, float scale, float *row_max,
                           float *row_sum, float *corr);
 void attn_flash_accum_f16(float *acc, const __fp16 *t, size_t m, size_t dv, long t_rs,

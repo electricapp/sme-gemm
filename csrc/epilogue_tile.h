@@ -1,30 +1,13 @@
-// The NODE-MAJOR tile epilogue, one template over the stored element type and
-// the slice orientation: rows of row-major C (vector spans N) or columns of
-// col-major C (vector spans M). Included by epilogue.h after the per-dtype
-// evaluators, whose activations it builds on.
+// The node-major tile epilogue: rows of row-major C or columns of col-major C.
 //
-// Interpreting the op-graph per output slice pays a full dispatch on EVERY row
-// or column -- for a wide output that is n_nodes*n_slices interpreted dispatches
-// plus an out-of-line call per slice (the activations bloat the body
-// past the inliner), and the call, made with ZA live, sets up a lazy save each
-// time. The op-graph is built once per GEMM and is tiny, so that dispatch is
-// loop-invariant across the slices of a tile.
+// ep_block applies the graph to up to four slices in Z registers, dispatching each node
+// once for the block. The operand along a slice is one vector per node, the one across
+// it a splat per slice. Slice s of the block is tile slice s0 + s; the tile starts at
+// output (m0, n0).
 //
-// ep_block applies the whole op-graph to a BLOCK of `nr` (<= 4) slices held in
-// Z registers, node-major: each node dispatches ONCE for the block. The operand
-// that runs along a slice is one vector per node (COL for rows, ROW for
-// columns), the one fixed per slice a splat (ROW for rows, COL for columns),
-// and scalars and activation constants load once per node. The slices never
-// touch memory between the ZA read and the final store, so the only cost beyond
-// the bare store is the op math. Slice s of the block is tile slice s0 + s; the
-// tile starts at output row m0, column n0.
-//
-// A slice computes as one vector (f16, dequantized f32) or as two halves: f32 and f64, whose
-// slices span two ZA tiles, and bf16, which widens its 32 lanes into two f32
-// halves, runs the graph in f32 and rounds once at the store. pm is the
-// element-size predicate the kernel holds; pl / ph are the predicates of the lo
-// / hi half along the slice (for a one-vector slice, both are its predicate),
-// and the hi half sits hoff elements past the lo one.
+// A slice computes as one vector (f16, dequantized f32) or two halves (f32, f64, and
+// bf16 widened to f32). pl / ph are the halves' predicates; the hi half sits hoff
+// elements past the lo one.
 #ifndef SME_GEMM_EPILOGUE_TILE_H
 #define SME_GEMM_EPILOGUE_TILE_H
 
@@ -32,11 +15,8 @@
 
 #include "sme_tile.h"
 
-// x / d for a splat divisor (a *_SCALAR node, or ROW/COL in its broadcast
-// orientation). SVE has no divide by a scalar, so multiply by 1/d (~1 ULP) when it is
-// finite, else the true divide: d is 0, or so small that 1/d overflows C while x/d
-// need not, which ordinary f16 numbers reach (|d| below ~1.53e-5). W is the scalar
-// type the reciprocal is formed in.
+// x / d for a splat divisor: times 1/d (~1 ULP) when that is finite, else a true divide
+// (d is 0 or so small that 1/d overflows C). W forms the reciprocal.
 template <class C, class W>
 SME_INLINE Vec<C> ep_div_splat(svbool_t p, Vec<C> x, W d) __arm_streaming {
     C r = (C)((W)1 / d);
@@ -435,11 +415,8 @@ SME_INLINE void ep_block(svbool_t pm, svbool_t pl, svbool_t ph, E *dst, long str
 #undef EP_EACH
 }
 
-// Slices [lo, hi) of a tile at dst (slice s at dst + s*stride), slice s read by
-// rd(s - lo): a ZA slice (the tile number is the reader's template argument),
-// or one already in registers. Scale applies beta (vb) first; a caller that
-// knows beta is 1 drops it, since every vector op on a slice costs and a runtime
-// test of it perturbs the store's code.
+// Slices [lo, hi) of a tile at dst, slice s at dst + s*stride and read by rd(s - lo).
+// Scale applies beta (vb) first; a run-time test of it would perturb the store's code.
 template <class E, bool Cols, bool Scale, class G, class RD>
 SME_INLINE void ep_store_slices(svbool_t pm, svbool_t pl, svbool_t ph, E *dst, long stride,
                                 size_t hoff, RD &&rd, size_t lo, size_t hi, Vec<E> vb, Vec<E> va,

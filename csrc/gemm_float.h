@@ -1,9 +1,5 @@
-// The f32 and f64 MOPA kernels as one template over the element type T: each
-// super-tile is 2x2 ZA tiles of W = 64/sizeof(T) lanes (16 for f32, 8 for f64),
-// one K value per MOPA, fp in and out, so the store is either a direct ZA->C
-// write (pure C = A@B) or read/scale/epilogue/store. Included by gemm_f32.cc and
-// gemm_f64.cc, which instantiate it under their own target features and keep
-// the dtype-specific drivers, packing and GEMV paths.
+// The f32 and f64 MOPA kernels: super-tiles of 2x2 ZA tiles, W = 64/sizeof(T) lanes each.
+// Included by gemm_f32.cc and gemm_f64.cc, which keep the drivers.
 #ifndef SME_GEMM_FLOAT_H
 #define SME_GEMM_FLOAT_H
 
@@ -73,11 +69,8 @@ template <class T> struct FloatEpi : Combine<T> {
     }
 };
 
-// Zero ZA, then seed the live quadrants with the bias row through rank-1 MOPAs
-// (ones x bias): the lo bias half inits tiles 0 and 2, the hi half 1 and 3, and
-// the tiles the K-loop leaves dead stay zero. Out of line so the fold does not
-// perturb the store codegen. X = 1 seeds the second super-tile of a pair, after
-// the first's call has zeroed ZA (Zero false).
+// Zero ZA, then seed it with the bias row by rank-1 MOPAs. Out of line so the fold does
+// not perturb the store's code. X = 1, Zero false: the second super-tile of a pair.
 template <int X = 0, bool Zero = true, class T>
 __attribute__((noinline)) static void bias_init_za(const T *bias, size_t n0, size_t n, size_t nc,
                                                    size_t mr) __arm_streaming __arm_inout("za") {
@@ -272,11 +265,8 @@ template <class T> struct RowStats {
 };
 struct NoRowStats {};
 
-// One horizontal sum and max per finished row, over the whole row, right after
-// its M-tile's last N-tile wrote it -- so the row is still L1-resident. Doing it
-// per (row, N-tile) instead measured 2.2x slower than the GEMM itself:
-// svaddv/svmaxv are serializing cross-lane ops, and n_tiles of them per row
-// dwarf the sweep they save.
+// Sum and max of each finished row, once its last N-tile is stored and while it is in L1.
+// Per N-tile instead, the cross-lane reductions cost more than the GEMM.
 template <class T>
 SME_INLINE void reduce_rows(const T *dst, size_t m0, size_t mr, size_t n,
                             RowStats<T> out) __arm_streaming {

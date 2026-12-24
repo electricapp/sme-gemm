@@ -4,18 +4,9 @@
 #ifndef SME_GEMM_EPILOGUE_F16_H
 #define SME_GEMM_EPILOGUE_F16_H
 
-// The bulk of the activation menu is pulled OUT of line: it is what bloats the
-// epilogue past the inliner, and keeping it here lets the common add/mul/relu node
-// path inline cleanly into the node-major tile loops. RELU is handled at the
-// (inlined) call site -- it is a single svmax and the dominant fused activation. Per
-// node-major tile, the act dispatch is paid once per row-block, not once per row.
-// The transcendental kinds, GELU/SiLU/tanh/sigmoid included, upcast to f32 and reuse
-// the f32 versions forward-declared in epilogue.h.
-// Apply an f32 unary activation to an f16 vector by upcasting each half to f32,
-// applying, and downcasting (svcvt). The f16 vector holds VL/16 lanes; the lo
-// half is the even-indexed (bottom) f32 lanes, the hi half the top. Correctness
-// over speed for the exotic activations (as specified). `ACTF32` is an
-// expression in `lo`/`hi` (svfloat32_t) yielding the transformed half.
+// The activations stay out of line so add/mul/relu paths inline into the tile loops.
+// Transcendentals run in f32: each half (even lanes lo, odd hi) is upcast, transformed by
+// the expression ACTF32 in `lo`/`hi`, and rounded back.
 #define EP_F16_VIA_F32(ACTF32)                                                          \
     do {                                                                               \
         svbool_t p32 = svptrue_b32();                                                  \

@@ -1,14 +1,6 @@
-// SME widening 16-bit GEMMs (Apple M4+, base FEAT_SME): f16 x f16 and bf16 x
-// bf16 accumulated in f32 (FMOPA / BFMOPA) and narrowed back on the store. Both
-// operands pre-pack into the pair-interleaved [K/2, 32] layout, so the hot loop
-// is load -> MOPA with no zip; a 32x32 super-tile accumulates across all of K in
-// four independent ZA32 quadrants (no RAW between consecutive MOPAs); the whole
-// tile grid runs in one streaming session. The two element types differ only in
-// their f32 conversions (F16 and Bf16 below); everything else is one template.
-//
-// Computes dst = alpha*dst + beta*(A @ B): A is m x k, B is k x n, any strides.
-// One pass over the full K (no kc chunking), so alpha multiplies the original
-// dst exactly once.
+// Widening 16-bit GEMMs (M4+): f16 and bf16 accumulated in f32 and narrowed at the store,
+// dst = alpha*dst + beta*(A @ B). Panels are pair-interleaved, [ceil(K/2), 32]. One pass
+// over all of K, so alpha multiplies the original dst once.
 
 #include "sme_gemm_api.h"
 
@@ -138,11 +130,7 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
     using A = Mopa<T, float>;
     size_t per_tile = ep_cmul(kp, 32);
 
-    // Cache blocking (BLIS jc->ic): B-block + A-block resident in L2. nc_blk /
-    // mc_blk count 32-wide SUPER-tiles (= 2 packed 16-lane bands each), so
-    // tile_bytes is the full super-tile and the budget constant equals the total
-    // resident bytes (A-block + B-block) -- matching gemm_f32.cc. A band-sized
-    // tile_bytes would instead double the working set.
+    // Cache blocking (BLIS jc->ic) in super-tiles: A-block and B-block both in L2.
     size_t budget = quad_budget(kp, (size_t)16 << 20);
     size_t nc_blk = quad_nc_blk(budget, nt_hi - nt_lo);
     size_t mc_blk = budget / 2;
@@ -208,14 +196,10 @@ static inline void run_streaming(typename E::T *dst, long dst_cs, long dst_rs,
                            kp, comb);
 }
 
-// M-tile mt against row-major B read in place (`b` is B's column 0, row stride
-// b_rs), super-tiles [st, st + nst), nst <= 2. Rows 2p and 2p+1 zip into the
-// pair-interleaved bands the widening MOPA takes, so nothing is packed. Every
-// load is a full 128-byte line across both super-tiles: one A band (rows <= 16)
-// multiplies all four bands at once; otherwise the pass multiplies super-tile st
-// and writes st+1's bands to buf[2..3] for the packed kernel. `keep` also writes
-// st's bands to buf[0..1], for later M-tiles. Returns how many super-tiles it
-// multiplied. Row-major C.
+// M-tile mt against row-major B in place, super-tiles [st, st + nst), nst <= 2; rows 2p
+// and 2p+1 zip into the interleaved bands. One A band multiplies all four at once;
+// otherwise st+1's bands go to buf[2..3] for the packed kernel. `keep` also writes st's to
+// buf[0..1]. Returns how many super-tiles it multiplied. Row-major C.
 template <class E>
 __arm_locally_streaming __arm_new("za") static size_t
     run_direct(typename E::T *dst, long dst_rs, const typename E::T *a_pack, const typename E::T *b,

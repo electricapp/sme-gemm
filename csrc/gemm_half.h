@@ -1,14 +1,5 @@
-// The native 16-bit GEMMs (Apple M5+): f16 (FEAT_SME_F16F16) and bf16
-// (FEAT_SME_B16B16) as one template over the element type T. Each MOPA is a
-// 32x32 outer product into a ZA16 tile, and two independent tiles run in
-// lockstep (za0 for N-tile nt, za1 for nt+1) so consecutive MOPAs never hit the
-// same tile. ZA16 consumes one K-value per MOPA, so the packed panels are plain
-// [K, 32] tile-major (32 contiguous lanes per depth).
-//
-// Computes dst = alpha*dst + beta*(A @ B) with 16-bit accumulation; the
-// alpha/beta combine is in T. Included by gemm_f16f16.cc and gemm_b16b16.cc,
-// which instantiate it under their own target features and keep their 4-bit
-// paths.
+// The native 16-bit GEMMs (M5+), f16 and bf16: dst = alpha*dst + beta*(A @ B) accumulated
+// in 16 bits. Panels are [K, 32]. Included by gemm_f16f16.cc and gemm_b16b16.cc.
 #ifndef SME_GEMM_HALF_H
 #define SME_GEMM_HALF_H
 
@@ -29,11 +20,8 @@
 #include "panel_ring.h"
 #include "sme_tile.h"
 
-// What differs between the element types: the spellings that do not overload on
-// argument type, and the epilogue. f16 runs the op-graph natively; bf16 runs it
-// in f32 (upcast, compute, round once), which gives it the full op set. The
-// scalar walker is not streaming (it calls libm), so the strided and
-// col-major-tensor stores leave streaming mode to call it.
+// What differs between the types: spellings that do not overload, and the epilogue, which
+// bf16 runs in f32 and rounds once.
 template <class T> constexpr bool kBf16 = std::is_same_v<T, __bf16>;
 
 // The four ZA16 vectors of group w.
@@ -97,11 +85,8 @@ template <class T, class F> static inline void half_dispatch(const HalfEpi<T> &e
         f.template operator()<HalfOp::Graph>();
 }
 
-// The epilogue stores. Every SVE value reaches them as a parameter -- the
-// kernel's hoisted p16 and zero included -- so after inlining they are the
-// kernel's own registers; a fresh ptrue or a captured reference gets spilled
-// and reloaded around the out-of-line calls instead (see streaming_tiles).
-// Scale applies beta first; kernels instantiate without it for beta 1.
+// SVE values reach the epilogue stores as parameters: a fresh ptrue or a captured
+// reference would spill around their out-of-line calls.
 
 // Cell-by-cell store: strided C, or a col-major graph with a TENSOR operand.
 template <class T>
@@ -469,12 +454,6 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
                                                        dst + (long)(m0 + r) * dst_rs +
                                                            (long)n0 * dst_cs);
                             } else if (has_ep) {
-                                // Row slice (N-oriented, vector spans N), NODE-MAJOR:
-                                // read the live ZA tile directly into Z registers in
-                                // 4-row blocks and dispatch each op-graph node ONCE
-                                // per block across all its rows (invariant COL vector
-                                // / scalars / act constants loaded once per node, not
-                                // once per row); no memory bounce.
                                 T *base = dst + (long)m0 * dst_rs + (long)n0 * dst_cs;
                                 if (t == 0)
                                     ep_rows<Scale>(Tile<0>{}, p16, pst, z16, base, dst_rs, mrows,
@@ -514,11 +493,8 @@ static inline void run_streaming(T *dst, long dst_cs, long dst_rs, const T *a_pa
     });
 }
 
-// Row-major B read in place (`b` is B's column 0, row stride b_rs) for the tile
-// pair (nt, nt+1): a B row holds both tiles contiguously -- one 128-byte line --
-// so one x2 load per depth feeds the two MOPAs. With `cap` set the pass also
-// writes the pair out as packed [2][k][32] tiles, so later M-tiles can run the
-// packed kernel instead of re-walking B's rows. Row-major C only.
+// Tile pair (nt, nt+1) against row-major B in place (`b` is B's column 0). `cap`, if set,
+// gets the pair packed as [2][k][32] for later M-tiles. Row-major C.
 template <class T>
 __arm_locally_streaming __arm_new("za") static void run_direct(T *dst, long dst_rs, const T *a_pack,
                                                                const T *b, long b_rs, size_t m,
@@ -985,11 +961,8 @@ static int run(size_t m, size_t n, size_t k, uint16_t *dst, long dst_cs, long ds
                       });
 }
 
-// One row-major GEMM (C = A@B overwrite), already in streaming mode. B is read
-// straight from the row-major input (a 32-column tile at depth d is contiguous)
-// and each A tile is transposed through ZA into `a_scr` ([k][32]), so nothing is
-// packed outside the streaming session. `nodes` apply at the per-row store, as
-// streaming_tiles's row-major path does.
+// One row-major batch item (C = nodes(A@B)), already in streaming mode: B read in place,
+// each A tile transposed through ZA into `a_scr` ([k][32]).
 template <class T>
 static void batch_one(T *dst, const T *a, const T *b, T *a_scr, size_t m, size_t n, size_t k,
                       size_t n_tiles, const EpNode *nodes,
@@ -1062,11 +1035,8 @@ __arm_locally_streaming __arm_new("za") static void run_batched(size_t count, T 
                   nodes, n_nodes);
 }
 
-// `count` independent row-major C_i = A_i @ B_i of one shape in ONE streaming
-// session, so the entry and exit are paid once for the whole batch; lhs/rhs/dst
-// are contiguous batches (item strides m*k / k*n / m*n). The same epilogue (NULL
-// or no nodes for none) applies to every item; a trailing gelu/silu/sigmoid/tanh
-// runs as the NEON post-pass, as in run_packed.
+// `count` row-major GEMMs of one shape, contiguous, in one streaming session. `ep` applies
+// to every item.
 template <class T>
 static int run_batched_ep(size_t count, size_t m, size_t n, size_t k, uint16_t *dst,
                           const uint16_t *lhs, const uint16_t *rhs, const ep_desc16 *ep) {

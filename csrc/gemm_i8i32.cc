@@ -1,11 +1,5 @@
-// SME i8 GEMM driver (Apple M4+, base FEAT_SME, SMOPA i8*i8 -> i32).
-//
-// SMOPA accumulates 4 K-values per instruction (a 32-bit accumulator holds the
-// sum of four int8 products): ZA32[i,j] += sum_{s=0..3} A[i,4p+s]*B[4p+s,j].
-// So the 64-lane i8 operand packs 16 rows x 4 K-slices, the panels are
-// [ceil(K/4), 64] 4-way interleaved, and a 32x32 super-tile is four 16x16 i32
-// ZA quadrants. Output is raw i32 or, with a dequant descriptor, f32; the
-// kernels shared with i16 are in gemm_int.h.
+// i8 GEMM drivers (M4+): raw i32, or f32 through a dequant descriptor. Panels are
+// [ceil(K/4), 64], 4-way interleaved.
 
 #include "sme_gemm_api.h"
 
@@ -22,13 +16,8 @@
 
 using I8 = IntMopa<int8_t>;
 
-// Narrow-N (n <= 16: a single ZA32 N-band) row-major fast path. The 32x32
-// super-tile's right N-band (tiles 1,3, cols 16-31) is all pad when n <= 16, so
-// half the MOPAs are wasted (n=16 measured ~half of n=32 per flop). Pair two
-// M-tiles against the single N-band instead: za0/za2 = A[mt] (rows 0-15 / 16-31),
-// za1/za3 = A[mt+1] -- all four tiles cols 0..n, every MOPA productive. Row-major
-// only; covers raw i32 AND fused dequant (the dequantized f32 output). The
-// single N-tile sits at column 0, so n0 == 0.
+// One N-band (n <= 16), row-major C: two M-tiles against it, za0/za2 and za1/za3, so no
+// tile holds pad.
 template <class Out>
 __arm_locally_streaming __arm_new("za") static void run_narrow_rowmajor(
     Out out, long dst_rs, const int8_t *a_pack, const int8_t *b_pack, size_t m, size_t n,
@@ -158,12 +147,7 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
         return 0;
     }
 
-    // Flat-M (few M-tiles) but large/wide: M is the only M-chunk axis, so the
-    // M-parallel scheme below would run this on ONE cluster -- exactly the
-    // quantized small-m shape (n/k large). Parallelize over N
-    // instead: pack all of A once (cheap; m_tiles small) into a shared buffer and
-    // hand N-tile chunks to both clusters. C columns are disjoint per chunk; A and
-    // B (and dq) are read-only and shared. Needs >= 2 chunks to beat serial.
+    // One M-chunk but wide: split N instead, A packed once and shared.
     size_t N_CHUNK = 4;
     size_t nn_chunks = (n_tiles + N_CHUNK - 1) / N_CHUNK;
     if (n_chunks <= 1 && spread && nn_chunks >= 2) {

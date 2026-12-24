@@ -1,17 +1,8 @@
-// Small-m GEMV over ZA vector groups, one template over the MOPA atom for f16,
-// bf16, f32, f64, i8 and i16.
+// Small-m GEMV over ZA vector groups, for every dense dtype. Each FMLA (SDOT for the
+// ints) multiplies four bands of B at one depth by one value of A, taken by lane.
 //
-// With a few live rows a MOPA spends most of its work on rows that are not there.
-// Here every FMLA (SDOT for the ints) multiplies four bands of B at one depth
-// group by one value of A, taken by lane from a replicated 16-byte load, so A is
-// never broadcast in memory. The lane-indexed form issues at least twice as often
-// as the tuple-by-tuple one, which leaves one row bound on reading B and lets more
-// rows share each read.
-//
-// ZA: vector group 4*s + p sums set s's depth phase p (depth groups p, p+4, ...),
-// and vector j of a group is band j. Four phases per sum keep every FMLA clear of
-// the last one into its group. A band's result is (p0 + p1) + (p2 + p3) whichever
-// kernel summed it, so the packed and in-place kernels agree bit for bit.
+// Group 4*s + p sums set s's depth phase p (depth groups p, p+4, ...); vector j is band j.
+// A band's result is (p0 + p1) + (p2 + p3) in every kernel, so all agree bit for bit.
 #ifndef SME_GEMM_GEMV_H
 #define SME_GEMM_GEMV_H
 
@@ -65,11 +56,7 @@ bool gemv_rows(GemvRows<T> *out, const T *a, long rs, long cs, size_t m, size_t 
     return true;
 }
 
-// How a floating-point output stores acc. Settled when the output is built, on the
-// core: testing beta in the store would compare in the streaming unit and wait for
-// the flags to come back, ~40 ns a store. A plain store does not load alpha and beta
-// either: the core has just written them, so the unit's loads would wait for it, as
-// long as the rest of a small call takes.
+// Settled on the core, like Combine (sme_tile.h).
 enum class GemvStore : int { Plain, Scaled, Graph }; // acc, alpha*C + beta*acc, op-graph
 
 // Whether to go multi-core. Lower than gemm_spreads: a GEMV is bound on reading B.
@@ -82,17 +69,12 @@ static inline GemvStore gemv_store(T beta, int read_dst, const Ep *ep) {
     return (double)beta == 1.0 && !read_dst ? GemvStore::Plain : GemvStore::Scaled;
 }
 
-// `steps` steps of four depth groups, R rows by B bands, from packed bands
-// per_band bytes apart. A strided load puts depth group p of band j in
-// z(16 + 4p + j), so z(16+4p)..z(19+4p) is one depth group across the bands: the
-// operand the lane form takes. In asm because clang allocates the four tuples
-// apart from the loads and copies all sixteen registers every step, which costs
-// more than the FMLAs. Bands past B are zero registers, never loaded.
+// `steps` steps of four depth groups, R rows by B bands. The strided load puts depth group
+// p of band j in z(16 + 4p + j), so each depth group is one lane-form operand. Asm because
+// clang would copy all sixteen registers every step.
 //
-// pn covers a step's 256 bytes of a band; pa and pa2 its 4*sizeof(Acc) bytes of an
-// A row, the second only for the 8-byte accumulators, whose step is two quads. For
-// the 2-byte accumulators a step reads half a quad; Two runs steps in pairs, a whole
-// quad per A load (`steps` even, pa its 16 bytes).
+// pn covers a step's 256 bytes of a band, pa / pa2 its bytes of an A row (pa2 for 8-byte
+// accumulators only). Two runs steps in pairs, a whole quad of A per load.
 template <class A, size_t R, size_t B, bool Two = false>
 SME_INLINE void gemv_steps(const uint8_t *b, size_t per_band, GemvRows<typename A::T> a,
                            size_t step0, size_t steps, uint32_t buf, svcount_t pn, svbool_t pa,
@@ -390,11 +372,9 @@ SME_INLINE void gemv_mla_lane(uint32_t w, X4 b, Vec<T> aq) __arm_streaming __arm
     }
 }
 
-// R rows against bands [j_lo, j_hi) of a row-major B read in place; b_rm points at
-// band j_lo's first column. One load is four bands at one depth, the lane form's
-// operand as it stands. A pass covers up to 4/R such groups (set r*G + g), and its
-// loads go across the groups before down the rows: down one group at a power-of-two
-// row stride every load lands in the same L2 bank (1.8x slower).
+// R rows against bands [j_lo, j_hi) of row-major B in place; b_rm is band j_lo's first
+// column. Loads go across the pass's groups before down the rows: down one group, a
+// power-of-two stride hits a single L2 bank.
 template <class A, size_t R, class Out>
 __arm_locally_streaming __arm_new("za") static void gemv_rowb_rows(Out out,
                                                                    GemvRows<typename A::T> a,

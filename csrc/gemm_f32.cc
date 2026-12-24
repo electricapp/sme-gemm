@@ -1,9 +1,4 @@
-// SME f32 GEMM driver (Apple M4+, FMOPA single-precision). 32x32 super-tile =
-// four 16x16 ZA32 quadrants; one K-value per MOPA (no widening, no zip). fp32
-// in/out, so the epilogue is a direct ZA->memory store (pure C=A@B) or a
-// read/scale/store. Packing is plain [k, 16] per 16-wide band.
-//
-// Computes dst = alpha*dst + beta*(A @ B).
+// f32 GEMM drivers (M4+): dst = alpha*dst + beta*(A @ B). Panels are [k, 16] bands.
 
 #include "sme_gemm_api.h"
 
@@ -24,16 +19,11 @@
 // The packing atom: [k, 16] bands of 16 lanes, one depth per group (pack.h).
 using FA = Mopa<float, float>;
 
-// Largest B (n*k*4 bytes) the small path may read unpacked; justified at its use
-// site in gemm_sme_f32_run.
+// Largest B (bytes) the direct-B path reads unpacked.
 #define SME_F32_DIRECT_B_BYTES ((size_t)14 * 1024 * 1024)
 
-// Workers for the direct-B path's dynamic M-chunk claiming. Deliberately one
-// fewer than the number of chunks: hand every worker exactly one and the call
-// ends on the slowest, which is an E-cluster worker every time. Leaving a chunk
-// spare is what lets a P-cluster worker come back for it. Below four chunks
-// there is not enough left to steal and holding a worker back only
-// under-subscribes the machine.
+// Workers for claimed M-chunks: one short of the chunks, so a P worker comes back for the
+// spare instead of the call ending on an E worker. Below four chunks, one each.
 #define SME_F32_MAX_WORKERS 8
 static size_t f32_workers(size_t chunks) {
     if (chunks <= 3) return chunks;
@@ -53,14 +43,9 @@ static void pack_a_range(float *a_pack, const float *a, long rs, long cs, size_t
     pack_bands<FA>(a_pack + 2 * mt0 * ep_cmul(k, 16), a, rs, cs, m, k, 2 * mt0, 2 * mt1);
 }
 
-// Row-major B read in place for super-tile nt (`b` is B's column 0, row stride
-// b_rs): its two bands are one 128-byte line per row, so one x2 load per depth
-// feeds the MOPAs and nothing is packed. With `cap` set the pass also writes the
-// bands out packed ([2][k][16]) for the packed kernel to take the other
-// M-tiles, and prefetches B 16 rows ahead: the SME loads alone keep too few
-// misses in flight (128x8192x4096 1.45 -> 2.05 TF/s; neither the 16-bit kernels
-// nor a one-M-tile pass gain from it). See gemm_half.h's twin.
-// Row-major C, no epilogue.
+// Super-tile nt against row-major B in place (`b` is B's column 0), a 128-byte line per
+// depth. `cap`, if set, gets the bands packed for later M-tiles; that pass also prefetches
+// B, as its loads alone keep too few misses in flight. Row-major C, no epilogue.
 __arm_locally_streaming __arm_new("za") static void run_direct(
     float *dst, long dst_rs, const float *a_pack, const float *b, long b_rs, size_t m, size_t n,
     size_t k, size_t mt_lo, size_t mt_hi, size_t nt, float *cap, const Combine<float> &c) {
@@ -314,13 +299,8 @@ static int run_core(size_t m, size_t n, size_t k, float *dst, long dst_cs, long 
     // per-call B packing). The full parallel path's overhead dominates here.
 #define PACKA_SMALL(AP, MT0, MT1)                                                                  \
     pack_bands<FA>((AP) + 2 * (MT0) * per_tile, lhs, lhs_rs, lhs_cs, m, k, 2 * (MT0), 2 * (MT1))
-    // Direct-B path: read B straight from the row-major rhs rather than pay a
-    // full read and write of it to pack before any MOPA issues. B is then
-    // re-read per M-tile, so what decides this is B's FOOTPRINT, not the problem
-    // size -- 8192x1024x1024 and 2048^3 have the same flop count and opposite
-    // winners. Blocking the path over N does not lift the limit: a block still
-    // walks k depths at stride n, covering B's whole address range whatever its
-    // byte size, and packing is what makes that contiguous.
+    // Read B in place while its footprint is small. It is re-read per M-tile, so the
+    // footprint decides, not the flops; past it, packing makes the addresses contiguous.
     size_t b_budget = SME_F32_DIRECT_B_BYTES / sizeof(float);
     bool spread = gemm_spreads<FA>(m, n, k, ep && ep->n_nodes ? SME_EP_CELL : 0);
     if (rhs_cs == 1 && ep_cmul(n, k) <= b_budget) {
@@ -338,13 +318,8 @@ static int run_core(size_t m, size_t n, size_t k, float *dst, long dst_cs, long 
         } else {
             float *a_pack = (float *)malloc(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(float)));
             if (a_pack) {
-                // Chunks are CLAIMED off a shared cursor rather than handed out
-                // one per worker, so the P-cluster takes more of them than the
-                // E-cluster instead of the call ending on the slower half. Each
-                // worker still packs the chunk it is about to compute, which
-                // keeps the NEON pack overlapping MOPA issue -- splitting the
-                // pack into its own pass to allow finer scheduling costs more
-                // than the balance it buys.
+                // Chunks are claimed off a cursor, so the P-cluster takes more of them.
+                // Each worker packs the chunk it computes.
                 std::atomic<size_t> cursor = 0;
                 // Blocks capture by const value, so capture the POINTER: taking
                 // &cursor inside the block would give each worker its own.
@@ -429,12 +404,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, float *dst, long dst_cs
     }
     bool spread = gemm_spreads<FA>(m, n, k, ep && ep->n_nodes ? SME_EP_CELL : 0);
 
-    // Flat-M (few M-tiles) but large/wide: M is the only M-chunk axis, so the
-    // M-parallel scheme below would run this on ONE cluster. Parallelize over N
-    // instead -- pack all of A once (cheap; m_tiles is small) into a shared buffer
-    // and hand N-tile chunks to both clusters. C columns are disjoint per chunk;
-    // A and B are read-only and shared. f32 N-tiles carry no cross-tile state, so
-    // any chunk granularity is safe. Needs >= 2 chunks to beat the serial path.
+    // One M-chunk but wide: split N instead, A packed once and shared.
     size_t N_CHUNK = 4;
     size_t nn_chunks = (n_tiles + N_CHUNK - 1) / N_CHUNK;
     if (n_chunks <= 1 && spread && nn_chunks >= 2) {
@@ -464,11 +434,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, float *dst, long dst_cs
     float *a_pack = (float *)malloc(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(float)));
     if (!a_pack) return -1;
 
-    // N-block loop OUTSIDE the M dispatch, so one B-block serves every M-chunk
-    // while it is still L2-resident. Nested the other way each chunk sweeps all
-    // of B and B leaves L2 before the next chunk reaches it, re-streaming packed
-    // B from DRAM once per chunk -- 64 chunks x 64 MB at 4096^3 -- and the inner
-    // blocking cannot help because it only ever sees one chunk.
+    // N-blocks outside the M dispatch: one B-block serves every M-chunk from L2.
     size_t nc_blk = float_nc_blk(k, n_tiles);
     size_t n_blocks = (n_tiles + nc_blk - 1) / nc_blk;
     if (n_blocks > 1)

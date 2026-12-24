@@ -1,9 +1,5 @@
-// bf16 Q4 path: C(bf16) = A(bf16) @ dequant(B), B kept 4-bit resident.
-// Included at the end of gemm_b16b16.cc for its `bf16` typedef and gemm_half.h's
-// dense kernels (run_panels, apack_scratch); the f16 twin is gemm_f16f16_q4.h,
-// which describes the band-major resident layout both read. Scales and mins stay
-// f16 -- that is the GGUF Q4_0/Q4_1 on-disk type, and it carries more mantissa
-// than bf16, so one Q4Weights serves both compute paths.
+// bf16 Q4: the twin of gemm_f16f16_q4.h, which describes the layout. Included at the end
+// of gemm_b16b16.cc. Scales and mins stay f16, so one Q4Weights serves both.
 #ifndef SME_GEMM_B16B16_Q4_H
 #define SME_GEMM_B16B16_Q4_H
 
@@ -23,12 +19,9 @@ static void q4_lut_h_init(void) {
     }
 }
 
-// LUTI4 unpack of tiles [t0, t1) into consecutive [k][32] bf16 panels at `out`;
-// the bf16 twin of unpack_q4_f16. Per depth, FMLAL widens code*scale for the
-// band's four tiles exactly into f32 ZA on top of zero or the min (one rounding,
-// to f32), and BFCVTN rounds that to bf16, as dequant_q4_bf16_with does. FMLAL
-// writes each vector's even and odd columns to groups w and w+1, so the min is
-// seeded the same way and BFCVTN interleaves them back.
+// Unpack tiles [t0, t1) into [k][32] bf16 panels at `out`, as dequant_q4_bf16_with:
+// code*scale (+ min) in f32, rounded once. FMLAL writes even and odd columns to groups w
+// and w+1, and BFCVTN interleaves them back.
 __arm_locally_streaming __arm_new("za", "zt0") static void unpack_q4_bf16(
     bf16 *out, const uint8_t *nibbles, const ep_f16 *scales, const ep_f16 *mins, size_t k,
     unsigned bshift, size_t t0, size_t t1, size_t nib_per_band, size_t sc_per_band) {
@@ -278,11 +271,7 @@ static void q4_lut_bf16_init(void) {
     }
 }
 
-// Q4 GEMM, bf16 accumulation (M5+ FEAT_SME_B16B16): the bf16 twin of
-// gemm_sme_f16f16_q4, over the same band-major 4-bit weights and f16 scales.
-// `block` is the K-block size (power of two; 32 = Q4_0/Q4_1). `mins` is NULL for
-// the scale-only form, else the matching offsets: w = scale*code + min.
-// `scales_bf16`/`mins_bf16` are bf16 copies for the GEMV.
+// The bf16 twin of q4_core. `scales_bf16` / `mins_bf16` are bf16 copies for the GEMV.
 static int q4_bf16_core(size_t m, size_t n, size_t k, uint16_t *dst, const uint16_t *lhs,
                         const uint8_t *nibbles, const uint16_t *scales, const uint16_t *mins,
                         const uint16_t *scales_bf16, const uint16_t *mins_bf16, size_t block,

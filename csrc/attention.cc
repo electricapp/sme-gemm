@@ -1,20 +1,8 @@
-// Row-softmax and flash-attention support passes (Apple aarch64, f32), and the
-// KV-cache attention built on them (attention_kv_sme.h puts a block's products
-// on the SME unit).
+// Row softmax and flash-attention passes, and the KV-cache attention built on them
+// (attention_kv_sme.h puts its products on the SME unit).
 //
-// The passes use NO SME -- hence the attn_ prefix rather than the sme_ one the
-// GEMM kernels carry. They are pure elementwise exp work, and measured on M5 over
-// 16M f32: scalar libm ~19 ms, streaming-SVE with the epilogue's ep_exp_f32
-// ~21 ms, plain NEON dispatched across all cores ~1.2 ms. Streaming-mode SVE
-// ALU throughput is tuned for MOPA rather than this, and the SME unit is shared
-// per cluster, so threading a streaming pass cannot help either.
-//
-// Rate: 2.14 cycles/element single-core, ~5.8x across the 4P+6E cluster. The
-// per-core figure is ~70% of the NEON issue limit for the ~24 vector ops each
-// 4-element group costs (max sweep + exp sweep + normalize sweep). DRAM traffic
-// is 8 B/element -- a row stays L1-resident across the three sweeps -- so at
-// 0.095 ns/element this draws ~84 GB/s of a ~150 GB/s machine: compute-bound,
-// not bandwidth-bound.
+// These are parallel NEON, not SME: streaming-mode ALU rates are poor for exp, and the
+// unit is shared per cluster.
 
 #include "sme_gemm_api.h"
 
@@ -31,11 +19,8 @@
 #define ATTN_PAR_MIN (1u << 16)
 #define ATTN_MAX_CHUNKS 64
 
-// exp(x) for four lanes, ~1e-7 relative: range-reduce to 2^n * 2^r with
-// r in [-0.5, 0.5], degree-5 minimax for 2^r, then scale by exponent bits.
-// The input clamp keeps n inside the f32 exponent range (a NaN input clamps to
-// the low bound, so NaN does not propagate -- callers pre-screen non-finite
-// maxima, which is what makes that safe here).
+// exp(x), ~1e-7 relative. The clamp turns NaN into the low bound, so callers screen
+// non-finite maxima first.
 static inline float32x4_t nexp_f32(float32x4_t x) {
     x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.33654f)), vdupq_n_f32(88.72283f));
     float32x4_t t = vmulq_n_f32(x, 1.4426950408889634f); // x * log2(e)
@@ -88,14 +73,8 @@ static void row_scale(float *rp, size_t n, float s) {
     for (; j < n; j++) rp[j] *= s;
 }
 
-// Split [0, m) into at most ATTN_MAX_CHUNKS row bands and run `body` on each,
-// in parallel when there is enough work to pay for the dispatch.
-//
-// The chunk cap is deliberately well above the core count: over-decomposing lets
-// dispatch_apply work-steal, which is what keeps the 6 E-cores contributing
-// instead of straggling. Measured on M5 over a 4.19M-element softmax, capping
-// chunks at the 4 P-cores costs 2.4x (739 us vs 308 us), and no size from the
-// parallel threshold upward prefers a smaller cap.
+// Run `body` on row bands of [0, m), in parallel when `work` pays for it. More chunks
+// than cores, so E-cores can steal rather than straggle.
 static void attn_rows(size_t m, size_t work, void (^body)(size_t, size_t)) {
     if (m == 0) return;
     size_t want = m < ATTN_MAX_CHUNKS ? m : ATTN_MAX_CHUNKS;
@@ -127,18 +106,12 @@ void attn_softmax_rows_f32(float *c, size_t m, size_t n, long rs, const float *r
     });
 }
 
-// One flash-attention key-block step, applied to the freshly computed score
-// block `s` (m x bj, row stride s_rs) and the running output accumulator `o`
-// (m x dv, row stride o_rs):
-//
-//   m_new = max(m_run, rowmax(s))
-//   corr  = exp(m_run - m_new)          (0 on the first block, m_run = -inf)
-//   s     = exp(s - m_new)
-//   l_run = corr*l_run + rowsum(s)
-//   o     = corr*o                      (the caller then does o += s @ V_block)
-//
-// `row_max` must be pre-filled with -INFINITY and `row_sum` with 0 before the
-// first block.
+// One flash-attention key block: score block `s` (m x bj) and running output `o`
+// (m x dv).
+//   m_new = max(m_run, rowmax(s)),  corr = exp(m_run - m_new)
+//   s = exp(s - m_new),  l_run = corr*l_run + rowsum(s),  o = corr*o
+// The caller then adds s @ V_block to o. Before the first block row_max must be
+// -INFINITY and row_sum 0.
 void attn_flash_block_f32(float *s, size_t m, size_t bj, long s_rs, float *o, size_t dv, long o_rs,
                          float *row_max, float *row_sum) {
     attn_rows(m, m * bj, ^(size_t i0, size_t i1) {
@@ -282,20 +255,12 @@ static inline void st1_bf16(uint16_t *p, float x) {
 ATTN_FLASH_HALF_IMPL(f16, __fp16)
 ATTN_FLASH_HALF_IMPL(bf16, uint16_t)
 
-// Single-query attention over an f16 KV cache: one query row's heads against
-// `len` cached keys, grouped-query aware (query head h reads KV head
-// h / (n_heads / n_kv_heads)). q is [n_heads][hd] f32, k and v are [len] rows
-// of f16 with stride ld (KV head kh at kh*hd), out is [n_heads][hd] f32;
-// scores is scratch for `len` floats. hd must be a multiple of 8.
+// One query row against an f16 KV cache of `len` keys; query head h reads KV head
+// h / (n_heads / n_kv_heads). q and out are [n_heads][hd] f32, k and v [len] rows of
+// stride ld (KV head kh at kh*hd), scores `len` floats. hd is a multiple of 8.
 //
-// Scores take FMLAL (f16 x f16 -> f32): q is rounded to f16 once and every
-// product and sum is exact-to-f32, four key rows at a time with low and high
-// halves, and alternate 8-dim chunks, in separate accumulators so sixteen
-// chains overlap; reading K from L2 (~110-125 GB/s a core on M5) is then the
-// limit, not FMLAL, and the same holds for PV. The values widen to
-// f32 and accumulate against f32 probabilities. Row-major keys keep an append a
-// plain row copy; the horizontal sums cost less than the strided writes a
-// transposed cache would need on every append.
+// Scores are FMLAL sums of f16 products, exact to f32, over enough separate accumulators
+// that reading K is the limit.
 static void kv_scores(float *s, const __fp16 *k, size_t len, size_t ld, const float *q,
                           size_t hd, float scale) {
     float16x8_t q16[32]; // hd <= 256
@@ -357,12 +322,8 @@ static void kv_scores(float *s, const __fp16 *k, size_t len, size_t ld, const fl
     }
 }
 
-// out[0..w) = inv * sum_t p[t] * v[t*ld + 0..w) for a constant w (8 to 64):
-// eight probabilities round to f16 into one register and FMLAL takes each by
-// lane, so a row costs one load and two FMLALs per 8 dims (no per-row widen or
-// broadcast). Inlined per w so the dims loop unrolls and the accumulators stay
-// in registers; 64 dims a pass is 16 chains, enough to cover FMLAL's latency
-// (32 dims, 8 chains, ran at about half the FMLAL rate on M5).
+// out[0..w) = inv * sum_t p[t] * v[t*ld + 0..w) for a constant w (8 to 64). FMLAL takes
+// each probability by lane; w = 64 gives enough chains to cover its latency.
 __attribute__((always_inline)) static inline void kv_pv_pass(float *out, const __fp16 *v,
                                                              size_t len, size_t ld, const float *p,
                                                              float inv, const size_t w) {
@@ -447,10 +408,7 @@ void attn_kv_f16(float *out, const float *q, const __fp16 *k, const __fp16 *v, s
     }
 }
 
-// Causal attention for a block of query rows: row i (position start + i)
-// attends to cached keys 0..start+i, so row i is attn_kv_f16 over the first
-// start+i+1 keys. Rows are independent, so large blocks split across cores
-// (dispatch_apply); each chunk mallocs its own score row. q and out are
+// Causal attention for a block of query rows: row i sees keys 0..start+i. q and out are
 // [rows][n_heads*hd]. Returns -1 if a scratch allocation fails.
 int attn_kv_causal_f16(float *out, const float *q, const __fp16 *k, const __fp16 *v, size_t start,
                     size_t rows, size_t ld, size_t n_heads, size_t n_kv_heads, size_t hd,

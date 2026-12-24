@@ -1,20 +1,11 @@
-// Causal attention over the f16 KV cache on the SME unit, for blocks of query
-// rows (attn_kv_causal_sme_f16). Included at the end of attention.cc for its
-// NEON exp and row passes.
+// attn_kv_causal_f16 on the SME unit. Included at the end of attention.cc.
 //
-// The same arithmetic as attn_kv_f16 -- q*scale rounded to f16, f32 scores from
-// f16 products, f32 exp, probabilities rounded to f16, f32 sums of p*v -- with
-// both products on the widening f16 MOPA (Mopa<__fp16, float>, sme_tile.h) and
-// the softmax in NEON between them. Only the order of the sums differs.
+// The same arithmetic as attn_kv_f16 with the sums in another order: both products on
+// the widening f16 MOPA, the softmax in NEON between them.
 //
-// Each KV head's keys and values are packed once as MOPA bands. A unit is one KV
-// head and a tile of R query positions times the head's g query heads (M = g*R
-// rows, a 32-row M-tile when g divides 32), so the group's heads share every K
-// and V load. Per chunk of ATTN_KC keys a unit computes its scores into an f32
-// row buffer, takes the masked softmax with running max and sum (flash
-// attention's rescale, exact when one chunk holds all the keys), and adds P@V
-// into an f32 output it normalizes at the end. Units go to workers longest
-// first, by a shared cursor.
+// Keys and values pack once per KV head. A unit is one KV head and R query positions
+// times its g query heads, which share every K and V load. Per ATTN_KC keys it scores,
+// takes the masked softmax with a running max and sum, and adds P@V.
 #ifndef SME_GEMM_ATTENTION_KV_SME_H
 #define SME_GEMM_ATTENTION_KV_SME_H
 

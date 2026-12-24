@@ -1,9 +1,6 @@
-// Panel ring: B is built block by block into a small ring of slots while the
-// GEMM consumes earlier blocks, so building B overlaps the multiply instead of
-// preceding it on one thread. Workers pull from two cursors -- build units (ready
-// once their slot's previous block is consumed) and GEMM items (ready once their
-// block is built) -- and take whichever is ready, so no worker sits behind one
-// slow (E-core) item. Included by each GEMM TU; the slot layout is the caller's.
+// Panel ring: B is built block by block into a few slots while the GEMM consumes earlier
+// blocks. Workers take whichever is ready, a build unit or a GEMM item, so none waits on
+// one slow (E-core) item.
 #ifndef SME_GEMM_PANEL_RING_H
 #define SME_GEMM_PANEL_RING_H
 

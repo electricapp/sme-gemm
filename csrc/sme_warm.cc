@@ -1,8 +1,5 @@
-// A short burst of streaming-mode work for the keep-awake helper (src/warm.rs):
-// enough to stop the cluster's SME unit idling between a caller's calls.
-// Vector FMLAs only, no ZA: they share the unit with a call in flight without
-// slowing it, so the helper never has to stand aside. (A ZA burst does slow
-// it, by 2x on a one-row Q4 GEMV, measured on M5.)
+// A short streaming burst that keeps the cluster's SME unit awake (src/warm.rs). Vector
+// FMLAs only: a ZA burst slows a call in flight.
 #include "sme_gemm_api.h"
 
 #include <arm_sme.h>

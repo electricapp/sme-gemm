@@ -4,40 +4,13 @@
 #ifndef SME_GEMM_EPILOGUE_SCALAR_H
 #define SME_GEMM_EPILOGUE_SCALAR_H
 
-// ===========================================================================
-// SCALAR EVALUATORS: walk the op-graph one cell at a time, in scalar f32/f64.
-// Used by the non-vectorizable store paths (strided/general/col-major-TENSOR).
+// The op-graph one cell at a time, for the strided and col-major-TENSOR stores. libm
+// calls from streaming code switch modes, so keep hot stores off this path.
 //
-// NOTE ON libm + STREAMING: these evaluators call libm (tanhf/expf/logf/erff).
-// They are invoked from inside the __arm_locally_streaming kernels on the
-// strided / col-major-TENSOR fallback arms, so the compiler brackets each libm
-// call with SMSTOP/SMSTART + a TPIDR2 lazy-save (ABI-correct, compiler-rt
-// linked). That is fine for these deliberately-rare "correctness over speed"
-// paths, but it is NOT free -- do not route a hot store through here.
-//
-// NaN SEMANTICS (unified across SIMD / C scalar / Rust; pinned by
-// tests/correctness/nan.rs):
-//   - MAX/MIN nodes and the standalone ReLU are maxNum/minNum. Lowering them to
-//     FMAX/FMIN instead makes the paths disagree -- those PROPAGATE NaN, so the
-//     answer would depend on the output layout. FMAXNM costs the same as FMAX
-//     (epilogue_bench: no change).
-//   - The activation clamps (relu6/hardsigmoid/hardswish, tanh/exp range
-//     clamps) deliberately still PROPAGATE NaN, matching Rust's `clamp`. Do not
-//     move those onto svmaxnm; it would break parity they already have.
-//
-// REMAINING CROSS-PATH DIVERGENCE (bounded, within the sqrt(K) tolerance):
-//   - DIV by a scalar/splat operand is a multiply-by-reciprocal, so ~1 ULP off
-//     true division (see ep_div_splat, which guards the overflow case). DIV by
-//     a full vector operand (ROW/COL-vector, TENSOR) is true svdiv and exact.
-//   - The transcendental activations are vector polynomials in the kernels and
-//     in the NEON pass (neon_act.h), libm here: equal to a few ULP of the
-//     compute type, times the exponent's magnitude for gelu/silu's vanishing
-//     tails.
-// log/exp ARE specified at the boundaries (log(0)=-inf, log(x<0)=NaN, exp
-// overflow=+inf) and the SIMD approximations honor them. Callers asserting
-// cross-path bit-identity on a transcendental activation or a splat-DIV should
-// not rely on it -- use the documented tolerance.
-// ===========================================================================
+// NaN (tests/correctness/nan.rs): MAX/MIN nodes and relu are maxNum/minNum on every
+// path; the activation clamps propagate NaN, like Rust's `clamp`.
+// Not bit-identical to the vector paths: splat DIV is ~1 ULP off (ep_div_splat),
+// transcendentals a few ULP.
 
 // Accurate scalar activation in f32 (libm). Used by the strided/general store
 // path -- not perf-critical, so it uses the exact tanhf/expf rather than the vector
@@ -116,12 +89,8 @@ static inline float ep_act_scalar_aux(float x, int act, float alpha) {
     return ep_act_scalar(x, act);
 }
 
-// maxNum/minNum (NaN operand discarded, number wins) -- matches Rust's
-// f32::max and the svmaxnm/svminnm the vector paths use. `x > v ? x : v` is NOT
-// equivalent: it returns NaN when the OPERAND is NaN. fmaxf lowers to a single
-// FMAXNM here, so no libm call enters the streaming region. Not for the
-// activation clamps (relu6/hardsigmoid/hardswish/tanh/exp), which propagate NaN
-// to match Rust's `clamp`.
+// maxNum/minNum: a NaN operand loses. `x > v ? x : v` would return it. Not for the
+// activation clamps, which propagate NaN.
 #define EP_MAXNUM(a, b) _Generic((a), float: fmaxf, double: fmax)((a), (b))
 #define EP_MINNUM(a, b) _Generic((a), float: fminf, double: fmin)((a), (b))
 

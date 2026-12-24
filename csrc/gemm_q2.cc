@@ -1,29 +1,16 @@
-// 2-bit and 1-bit paths: C(f16) = A(f16) @ dequant(B), B kept 2- or 1-bit
-// resident, int8 products (SME2 LUTI2/LUTI4 + SDOT; MOVAZ from SME2p1). M5+.
+// 2-bit and 1-bit weights: C(f16) = A(f16) @ dequant(B) on int8 products (LUTI + SDOT). M5+.
 //
-// B is resident band-major: bands of Q2_BAND = 64 columns, and for each group
-// of four depths (a quad) a band holds its 64 columns' codes. The expansion of
-// a quad is 256 int8 weights in four vectors, vector v holding columns
-// 16v..16v+15 four depths each -- exactly the first operand of one indexed
-// SDOT vg1x4:
-//   - 2-bit: 64 bytes a quad, byte c holding column c's four codes (depth 4q+i
-//     at bits 2i). One LUTI2 x4 .B expands a quad; `lut` holds the four int8
-//     values the codes map to, as LUTI2 .B reads the low byte of ZT0's 32-bit
-//     entries 0-3.
-//   - 1-bit: 32 bytes a quad, nibble c (low nibble first) holding column c's
-//     four signs (depth 4q+i at bit i, 1 for +1). One LUTI4 x4 .S expands a
-//     quad (half a vector): entry e of the table is the four bytes +-1 that
-//     nibble e stands for.
-// k is padded to kp, a multiple of 16; codes past k are never weighted (A is
-// zero there). Scales are [band][nbk][64] f16, one per (column, K-block), each
-// block's 64 interleaved so FCVT and FCVTLT widen them in column order: half h
-// of the 32 in vector v is column 32v + h/2 + 16(h%2).
+// Layout: bands of Q2_BAND = 64 columns; per quad of depths
+//   2-bit: 64 bytes, byte c = column c's four codes, depth 4q+i at bits 2i; `lut` maps
+//          codes to int8
+//   1-bit: 32 bytes, nibble c (low first) = column c's four signs, depth 4q+i at bit i,
+//          1 for +1
+// k is padded to a multiple of 16. Scales are [band][nbk][64] f16; half h of the 32 in
+// vector v is column 32v + h/2 + 16(h%2), the order FCVT and FCVTLT widen.
 //
-// A is quantized per (row, K-block) before the kernel: s = amax/127 and
-// q = round_even(a * 127/amax), so every product is an exact int32 sum. At each
-// block edge the sum folds into an f32 total as total + f32(sum) * (scale*s),
-// fused, block by block in K order. Nothing in a column's result depends on how
-// rows, bands or threads are split, and src/kernels/q2 computes the same bits.
+// A is quantized per (row, K-block): s = amax/127, q = round_even(a * 127/amax). Block
+// sums are exact int32 and fold into an f32 total in K order, so results do not depend on
+// how rows, bands or threads split, and src/kernels/q2 computes the same bits.
 #include "sme_gemm_api.h"
 
 #include "epilogue.h"
@@ -114,11 +101,8 @@ static inline size_t q2_cap(size_t rows) {
 }
 #define Q2_MAXR 5
 
-// ZA groups of a pass with Q2R rows, Q2B bands and Q2C sum chains per (row,
-// band), Q2R*Q2B*(2*Q2C + 1) <= 16: the f32 totals of row r, band j in group
-// r*Q2B + j; the int32 sums of set s (blocks alternate sets, so a block folds
-// one step into the next, after its SDOTs have retired) and chain c (quads
-// alternate chains, so consecutive SDOTs into a sum are Q2C*Q2R*Q2B apart).
+// ZA groups with Q2R rows, Q2B bands, Q2C chains (Q2R*Q2B*(2*Q2C + 1) <= 16): totals at
+// r*Q2B + j, then the sums of set s (alternates by block) and chain c (by quad).
 #define Q2_TOT(r, j) ((uint32_t)((r) * Q2B + (j)))
 #define Q2_SUM(r, j, c, s) ((uint32_t)(Q2R * Q2B + (((s) * Q2C + (c)) * Q2R + (r)) * Q2B + (j)))
 

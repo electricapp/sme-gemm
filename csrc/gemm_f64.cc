@@ -1,8 +1,4 @@
-// SME f64 GEMM driver (Apple M5+, FEAT_SME_F64F64, FMOPA double-precision).
-// SVL=512 gives 8 f64 lanes, so a 16x16 super-tile is four 8x8 ZA64 quadrants;
-// one K-value per MOPA. Packing is plain [k, 8] per 8-wide band.
-//
-// Computes dst = alpha*dst + beta*(A @ B).
+// f64 GEMM drivers (M5+): dst = alpha*dst + beta*(A @ B). Panels are [k, 8] bands.
 
 #include "sme_gemm_api.h"
 
@@ -72,8 +68,7 @@ static int run_core(size_t m, size_t n, size_t k, double *dst, long dst_cs, long
         } else {
             double *a_pack = (double *)xmalloc(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(double)));
             if (a_pack) {
-                // Chunks claimed off a shared cursor, packing kept with compute;
-                // see gemm_sme_f32_run for why.
+                // Chunks claimed off a cursor; see gemm_f32.cc.
                 std::atomic<size_t> cursor = 0;
                 std::atomic<size_t> *cur = &cursor;
                 dispatch_apply(f64_workers(sc_n),
@@ -145,13 +140,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_c
         return 0;
     }
 
-    // Flat-M (few M-tiles) but large/wide: M is the only M-chunk axis, so the
-    // M-parallel scheme below would run this on ONE cluster. Parallelize over N
-    // instead -- pack all of A once (cheap; m_tiles is small) into a shared buffer
-    // and hand N-tile chunks to both clusters. C columns are disjoint per chunk;
-    // A and B are read-only and shared. f64 N-tiles carry no cross-tile state, so
-    // any chunk granularity is safe. Needs >= 2 chunks to beat the serial path.
-    // (Mirrors the f32 driver.)
+    // One M-chunk but wide: split N instead, A packed once and shared.
     size_t N_CHUNK = 4;
     size_t nn_chunks = (n_tiles + N_CHUNK - 1) / N_CHUNK;
     if (n_chunks <= 1 && spread && nn_chunks >= 2) {
@@ -181,8 +170,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_c
     double *a_pack = (double *)xmalloc(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(double)));
     if (!a_pack) return -1;
 
-    // N-block loop OUTSIDE the M dispatch, so one B-block serves every M-chunk
-    // while it is still L2-resident; see gemm_f32.cc for the traffic argument.
+    // N-blocks outside the M dispatch: one B-block serves every M-chunk from L2.
     size_t nc_blk = float_nc_blk(k, n_tiles);
     size_t n_blocks = (n_tiles + nc_blk - 1) / nc_blk;
     if (n_blocks > 1)

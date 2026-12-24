@@ -1,16 +1,10 @@
-// Operand packing for the MOPA kernels, one template over the MOPA atom A
-// (Mopa<T, Acc> in sme_tile.h). A band is A::kTile lanes -- rows of A or columns
-// of B -- by k depths, stored as ceil(k / A::kGroup) depth groups of A::kRow
-// elements, one 64-byte vector each:
+// Operand packing, one template over the MOPA atom (sme_tile.h). A band is kTile lanes
+// (rows of A or columns of B) by k depths, in 64-byte depth groups:
 //
-//   band[p * kRow + kGroup * i + s] = src[i, kGroup * p + s],
+//   band[p * kRow + kGroup * i + s] = src[i, kGroup * p + s],  zero past the edges.
 //
-// zero past the operand's lane and depth edges. One lane's group is a unit of
-// kGroup * sizeof(T) bytes (2, 4 or 8), so a lane-contiguous-in-depth operand
-// (row-major A, column-major B) packs by transposing units, 16 / unit lanes at a
-// time, four lane groups to a depth group; a lanes-contiguous operand (row-major
-// B, column-major A) packs by copying each depth row (kGroup 1) or interleaving
-// kGroup of them. Packing moves bit patterns: only the sizes matter.
+// Operands contiguous in depth (row-major A, col-major B) transpose units of
+// kGroup * sizeof(T) bytes; operands contiguous in lanes copy or interleave.
 #ifndef SME_GEMM_PACK_H
 #define SME_GEMM_PACK_H
 
@@ -130,14 +124,9 @@ static void pack_lanes_edge(typename A::T *out, const typename A::T *row, long d
             out[A::kGroup * i + g] = row[(long)i + (long)g * depth_stride];
 }
 
-// The whole depth groups [0, full) of a band whose lanes are each contiguous in
-// depth. DEPTH-OUTER: the four lane groups of a depth group fill its 64-byte
-// line back to back, so the panel is walked once. Lanes in whole N-lane groups
-// transpose, two blocks a step: each lane's 32 contiguous bytes load together
-// and the two vtrn ladders overlap (one alone runs latency-bound over its
-// strided loads). The rest copy unit by unit. Out of line: the transposes'
-// strided addresses are set up once per band here, not in every band's
-// prologue (a 64x64 pack ran 1.16-1.36x with them inlined).
+// Whole depth groups [0, full) of a band contiguous in depth. Depth-outer, so the panel is
+// walked once; two transposes a step, since one alone is latency-bound. Out of line to
+// set the strided addresses up once per band.
 template <class A>
 __attribute__((noinline)) static void pack_depth_groups(typename A::T *dst,
                                                         const typename A::T *src, long lane_stride,
@@ -322,16 +311,11 @@ __arm_locally_streaming __arm_new("za")
 #define PACK_ZA_MIN_BYTES ((size_t)128)
 #define PACK_ZA_MAX_BYTES ((size_t)4 << 20)
 
-// Bands [b0, b1) of an operand with `lanes` lanes (band b is lanes [b*kTile,
-// (b+1)*kTile)) into consecutive bands at dst, which is band b0. Bands past the
-// edge zero-fill without reading src: the base is clamped, so no out-of-bounds
-// pointer is even formed.
+// Bands [b0, b1) of an operand with `lanes` lanes into consecutive bands at dst. Bands
+// past the edge zero-fill without reading src.
 //
-// With lanes contiguous, a band covers 64 / kGroup bytes of each source row, so
-// kGroup bands share each row's 64-byte line and advance through depth
-// together. Past an 8 KB row pitch the rows sit pages apart and four bands go
-// together, one walk per page for four lines (G = 1: f32 4096^2 prepack 0.90x,
-// f64 0.81x); below it, extra bands only add write streams (1024^2: 1.05x).
+// With lanes contiguous, kGroup bands share each row's 64-byte line and advance together;
+// past an 8 KB pitch four do, one page walk for four lines.
 template <class A>
 static void pack_bands(typename A::T *dst, const typename A::T *src, long lane_stride,
                        long depth_stride, size_t lanes, size_t k, size_t b0, size_t b1) {
