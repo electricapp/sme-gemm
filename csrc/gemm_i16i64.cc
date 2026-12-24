@@ -51,7 +51,7 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
 
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    bool spread = gemm_spreads<I16>(m, n, k);
+    bool spread = gemm_spreads<I16>(m, n, k, std::is_same_v<Out, DequantOut> ? SME_EP_CELL : 0);
     if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
         GemvRows<int16_t> rows;
         if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<int16_t>)) return -1;

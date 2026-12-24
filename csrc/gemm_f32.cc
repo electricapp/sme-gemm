@@ -322,10 +322,11 @@ static int run_core(size_t m, size_t n, size_t k, float *dst, long dst_cs, long 
     // walks k depths at stride n, covering B's whole address range whatever its
     // byte size, and packing is what makes that contiguous.
     size_t b_budget = SME_F32_DIRECT_B_BYTES / sizeof(float);
+    bool spread = gemm_spreads<FA>(m, n, k, ep && ep->n_nodes ? SME_EP_CELL : 0);
     if (rhs_cs == 1 && ep_cmul(n, k) <= b_budget) {
         size_t sc_chunk = 2;
         size_t sc_n = (m_tiles + sc_chunk - 1) / sc_chunk;
-        if (sc_n <= 1 || !gemm_spreads<FA>(m, n, k)) {
+        if (sc_n <= 1 || !spread) {
             float *a_pack =
                 apack_scratch<float>(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(float)));
             if (a_pack) {
@@ -371,7 +372,6 @@ static int run_core(size_t m, size_t n, size_t k, float *dst, long dst_cs, long 
 #undef PACKA_SMALL
 
     if (m > GEMV_ROWS_MAX || dst_cs != 1) {
-        bool spread = gemm_spreads<FA>(m, n, k);
         if (!spread || use_cols(m, n, ep_cmul(ep_cmul(m, k), sizeof(float))))
             return run_cols(dst, dst_cs, dst_rs, lhs, lhs_rs, lhs_cs, m, n, k, alpha, beta,
                             read_dst, rhs, rhs_rs, rhs_cs, ep, spread);
@@ -427,7 +427,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, float *dst, long dst_cs
         gemv_packed_run<FA>(out, rows, m, b_pack, k, 2 * n_tiles, 8, gemv_spreads(m, n, k));
         return 0;
     }
-    bool spread = gemm_spreads<FA>(m, n, k);
+    bool spread = gemm_spreads<FA>(m, n, k, ep && ep->n_nodes ? SME_EP_CELL : 0);
 
     // Flat-M (few M-tiles) but large/wide: M is the only M-chunk axis, so the
     // M-parallel scheme below would run this on ONE cluster. Parallelize over N
@@ -521,7 +521,7 @@ int gemm_sme_f32_rows_packed(size_t m, size_t n, size_t k, float *dst, const flo
     size_t m_tiles = (m + 31) / 32, per_tile = ep_cmul(k, 16);
     size_t M_CHUNK = 2, n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
     RowStats<float> stats = {row_sum, row_max};
-    if (n_chunks <= 1 || !gemm_spreads<FA>(m, n, k)) {
+    if (n_chunks <= 1 || !gemm_spreads<FA>(m, n, k, SME_EP_CELL)) {
         float *a_pack =
             apack_scratch<float>(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(float)));
         if (!a_pack) return -1;

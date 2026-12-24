@@ -195,7 +195,6 @@ __arm_locally_streaming __arm_new("za") static void narrow_tiles(T *dst, long ds
     svbool_t p16 = svptrue_b16();
     svcount_t pn = svptrue_c16();
     const Vec<T> z16 = Sve<T>::zero();
-    const Vec<T> va = e.template va<T>(), vb = e.template vb<T>();
     size_t per_tile = ep_cmul(k, 32);
     const EpNode *nodes = e.nodes;
     uint32_t n_nodes = e.n_nodes;
@@ -243,6 +242,7 @@ __arm_locally_streaming __arm_new("za") static void narrow_tiles(T *dst, long ds
             A::template mopa<1>(p16, svld1(p16, a1t + d * 32), u);
         }
 
+        const Vec<T> va = e.template va<T>(), vb = e.template vb<T>(); // per tile: gemm_float.h
         if (pure) {
             for (size_t r = 0; r < mrows0; r++)
                 svst1_hor_za16(0, (uint32_t)r, pst,
@@ -350,7 +350,6 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
     svbool_t p16 = svptrue_b16();
     svcount_t pn = svptrue_c16();
     const Vec<T> z16 = Sve<T>::zero();
-    const Vec<T> va = e.template va<T>(), vb = e.template vb<T>();
     size_t per_tile = ep_cmul(k, 32);
     int col_major = (dst_rs == 1);
     int row_major = (dst_cs == 1);
@@ -416,6 +415,7 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
                         if (ntt >= n_tiles) break;
                         size_t n0 = ntt * 32;
                         size_t ncols = (n - n0 < 32) ? (n - n0) : 32;
+                        const Vec<T> va = e.template va<T>(), vb = e.template vb<T>();
                         if (col_major) {
                             svbool_t pst = svwhilelt_b16((uint64_t)0, (uint64_t)mrows);
                             if (pure) {
@@ -529,7 +529,6 @@ __arm_locally_streaming __arm_new("za") static void run_direct(T *dst, long dst_
     svbool_t p16 = svptrue_b16();
     svcount_t pn = svptrue_c16();
     const Vec<T> z16 = Sve<T>::zero();
-    const Vec<T> va = comb.va<T>(), vb = comb.vb<T>();
     bool pure = comb.plain();
     int read_dst = comb.reads;
     size_t per_tile = ep_cmul(k, 32), kfull = k & ~(size_t)3, n_tiles = (n + 31) / 32;
@@ -561,6 +560,7 @@ __arm_locally_streaming __arm_new("za") static void run_direct(T *dst, long dst_
             DIRECT_STEP(svld1(p16, at + d * 32), bt + (long)d * b_rs, d)
 #undef DIRECT_STEP
         size_t m0 = mt * 32, mrows = m - m0 < 32 ? m - m0 : 32;
+        const Vec<T> va = comb.va<T>(), vb = comb.vb<T>();
         for (size_t t = 0; t < 2 && nt + t < n_tiles; t++) {
             size_t n0 = (nt + t) * 32;
             svbool_t pst = svwhilelt_b16((uint64_t)0, (uint64_t)(n - n0 < 32 ? n - n0 : 32));
@@ -578,6 +578,12 @@ __arm_locally_streaming __arm_new("za") static void run_direct(T *dst, long dst_
             }
         }
     }
+}
+
+// A graph costs a 16-bit cell about four times what it costs an f32 one, in MACs.
+template <class T>
+static inline bool half_spreads(size_t m, size_t n, size_t k, const ep_desc16 *ep) {
+    return gemm_spreads<Mopa<T, T>>(m, n, k, ep && ep->n_nodes ? 4 * SME_EP_CELL : 0);
 }
 
 // Pack A's M-tiles [mt_lo, mt_hi) into their [k, 32] slots of a_pack (pack.h).
@@ -619,7 +625,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, uint16_t *dst, long dst
         gemv_packed_run<Mopa<T, T>>(out, rows, m, bp, k, n_tiles, 4, gemv_spreads(m, n, k));
         return 0;
     }
-    bool spread = gemm_spreads<Mopa<T, T>>(m, n, k);
+    bool spread = half_spreads<T>(m, n, k, ep);
 
     // One N-tile: pair two M-tiles against it instead of a pad tile.
     int narrow = (n_tiles == 1 && dst_cs == 1);
@@ -779,7 +785,7 @@ static int run_panels(T *dst, long dst_cs, long dst_rs, const T *a, long lhs_rs,
     size_t nc_blk = nt_end ? half_nc_blk(k, nt_end) : 2;
     size_t n_blocks = nt_end ? (nt_end + nc_blk - 1) / nc_blk : 1;
     size_t M_CHUNK = 2, n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    bool spread = gemm_spreads<Mopa<T, T>>(m, n, k);
+    bool spread = half_spreads<T>(m, n, k, ep);
     // GEMM items per block: M-chunks x N-subranges.
     size_t n_sub = spread ? (RING_ITEMS + n_chunks - 1) / n_chunks : 1, max_sub = (nc_blk + 1) / 2;
     if (n_sub > max_sub) n_sub = max_sub;
@@ -998,7 +1004,15 @@ static void batch_one(T *dst, const T *a, const T *b, T *a_scr, size_t m, size_t
     for (size_t mt = 0; mt < m_tiles; mt++) {
         size_t m0 = mt * 32;
         size_t mrows = (m - m0 < 32) ? (m - m0) : 32;
-        pack_band_za<A>(a_scr, a + m0 * k, (long)k, k, mrows);
+        for (size_t d0 = 0; d0 < k; d0 += 32) {
+            size_t dc = k - d0 < 32 ? k - d0 : 32;
+            svbool_t pk = svwhilelt_b16((uint64_t)0, (uint64_t)dc);
+            svzero_za();
+            for (size_t r = 0; r < mrows; r++)
+                svld1_hor_za16(0, (uint32_t)r, pk, a + (m0 + r) * k + d0);
+            for (size_t c = 0; c < dc; c++)
+                svst1_ver_za16(0, (uint32_t)c, p16, a_scr + (d0 + c) * 32);
+        }
         for (size_t nt = 0; nt < n_tiles; nt += 2) {
             size_t n0 = nt * 32;
             size_t n1 = n0 + 32;

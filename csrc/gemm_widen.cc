@@ -93,9 +93,10 @@ SME_RARE_STORE void widen_store_strided(typename E::T *cell, long dst_cs, long d
 // by C's layout. X = 1 stores the second super-tile of a pair (tiles t ^ 1).
 template <class E, int X>
 SME_INLINE void widen_store(typename E::T *dst, long dst_cs, long dst_rs, size_t m0, size_t n0,
-                            size_t mr, size_t nc, const Combine<float> &comb, svfloat32_t va,
-                            svfloat32_t vb) __arm_streaming __arm_in("za") {
+                            size_t mr, size_t nc,
+                            const Combine<float> &comb) __arm_streaming __arm_in("za") {
     svbool_t p32 = svptrue_b32();
+    const svfloat32_t va = comb.va(), vb = comb.vb(); // per tile: see gemm_float.h
     int read_dst = comb.reads;
     if (dst_rs == 1) {
         // Col-major C: read ZA vertically so a column's 32 M-values land
@@ -135,7 +136,6 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
     size_t nt_hi, size_t kp, const Combine<float> &comb) {
     using T = typename E::T;
     using A = Mopa<T, float>;
-    const svfloat32_t va = comb.va(), vb = comb.vb();
     size_t per_tile = ep_cmul(kp, 32);
 
     // Cache blocking (BLIS jc->ic): B-block + A-block resident in L2. nc_blk /
@@ -161,7 +161,7 @@ __arm_locally_streaming __arm_new("za") static void streaming_tiles(
                     size_t n0 = nt * 32, nc = n - n0 < 32 ? n - n0 : 32;
                     svzero_za();
                     quad_accumulate<A, KSteps<2>>(kp, a_lo, a_hi, b_lo, b_hi, mr > 16, nc > 16);
-                    widen_store<E, 0>(dst, dst_cs, dst_rs, m0, n0, mr, nc, comb, va, vb);
+                    widen_store<E, 0>(dst, dst_cs, dst_rs, m0, n0, mr, nc, comb);
                 }
             }
         }
@@ -177,7 +177,6 @@ __arm_locally_streaming __arm_new("za") static void paired_tiles(
     const Combine<float> &comb) {
     using T = typename E::T;
     using A = Mopa<T, float>;
-    const svfloat32_t va = comb.va(), vb = comb.vb();
     size_t per_tile = ep_cmul(kp, 32);
     for (size_t mt = mt_lo; mt < mt_hi; mt += 2) {
         const T *a = a_pack + 2 * mt * per_tile;
@@ -187,12 +186,12 @@ __arm_locally_streaming __arm_new("za") static void paired_tiles(
             size_t m1 = m0 + 32, mr1 = m - m1 < 32 ? m - m1 : 32;
             pair_accumulate<A, KSteps<2>>(kp, a, a + per_tile, a + 2 * per_tile, a + 3 * per_tile,
                                           b_pack, mr1 > 16);
-            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, comb, va, vb);
-            widen_store<E, 1>(dst, dst_cs, dst_rs, m1, 0, mr1, n, comb, va, vb);
+            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, comb);
+            widen_store<E, 1>(dst, dst_cs, dst_rs, m1, 0, mr1, n, comb);
         } else {
             quad_accumulate<A, KSteps<2>>(kp, a, a + per_tile, b_pack, b_pack + per_tile, mr0 > 16,
                                           false);
-            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, comb, va, vb);
+            widen_store<E, 0>(dst, dst_cs, dst_rs, m0, 0, mr0, n, comb);
         }
     }
 }
@@ -226,7 +225,6 @@ __arm_locally_streaming __arm_new("za") static size_t
     using A = Mopa<T, float>;
     svbool_t p16 = svptrue_b16(), p32 = svptrue_b32();
     const Vec<T> z16 = Sve<T>::zero();
-    const svfloat32_t va = comb.va(), vb = comb.vb();
     int read_dst = comb.reads;
     size_t kp = (k + 1) / 2, per_tile = ep_cmul(kp, 32);
     const T *a_lo = a_pack + 2 * mt * per_tile, *a_hi = a_lo + per_tile;
@@ -268,6 +266,7 @@ __arm_locally_streaming __arm_new("za") static size_t
         else
             quad_mopa<A, false, true>(p16, al, al, bl, bh);
     }
+    const svfloat32_t va = comb.va(), vb = comb.vb();
     // Rows [r0, r1) of the tile pair (zl, zh) to the 32 columns from c0.
     auto store_rows = [&] [[gnu::always_inline]] (auto zl, auto zh, size_t r0, size_t r1,
                                                   size_t c0) __arm_streaming __arm_in("za") {

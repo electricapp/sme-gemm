@@ -149,7 +149,7 @@ static int run_packed(size_t m, size_t n, size_t k, Out out, long dst_cs, long d
     // run_narrow_rowmajor's M-tile pairing never idles za1/za3.
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    bool spread = gemm_spreads<I8>(m, n, k);
+    bool spread = gemm_spreads<I8>(m, n, k, std::is_same_v<Out, DequantOut> ? SME_EP_CELL : 0);
     if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
         GemvRows<int8_t> rows;
         if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<int8_t>)) return -1;

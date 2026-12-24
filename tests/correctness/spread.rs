@@ -13,7 +13,7 @@ use sme_gemm::{
 // gemm_spreads (csrc/sme_tile.h) for every dtype; BLOCK_M x BLOCK_N blocks are not.
 const SHAPES: [(usize, usize, usize); 3] = [(416, 513, 385), (700, 300, 500), (40, 1500, 1100)];
 const BLOCK_M: usize = 64;
-const BLOCK_N: usize = 320;
+const BLOCK_N: usize = 160;
 
 fn ints(seed: u64, len: usize) -> impl Iterator<Item = i8> {
     let mut s = seed;

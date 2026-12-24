@@ -269,7 +269,7 @@ SME_INLINE void za_transpose(size_t &d, uint8_t *dst, const uint8_t *src, long l
             za_st_groups<U, z>(r, pn, dst + (d + z * L + r) * 64);
     };
     for (; d + T * L <= full; d += T * L) {
-        if (valid < L) svzero_za();
+        svzero_za();
         const uint8_t *s = src + d * U;
         for (uint32_t i = 0; i < valid; i++, s += lane_bytes) {
             za_ld_lane<U, 0>(i, p, s);
@@ -291,7 +291,7 @@ SME_INLINE void za_transpose(size_t &d, uint8_t *dst, const uint8_t *src, long l
     } else if (d < full) {
         size_t w = full - d;
         svbool_t pw = svwhilelt_b8((uint64_t)0, (uint64_t)(w * U));
-        if (valid < L) svzero_za();
+        svzero_za();
         const uint8_t *s = src + d * U;
         for (uint32_t i = 0; i < valid; i++, s += lane_bytes)
             za_ld_lane<U, 0>(i, pw, s);
@@ -300,15 +300,6 @@ SME_INLINE void za_transpose(size_t &d, uint8_t *dst, const uint8_t *src, long l
                                dst + (d + r) * 64);
         d = full;
     }
-}
-
-// pack_depth_groups for a caller in streaming mode; clobbers ZA.
-template <class A>
-SME_INLINE void pack_band_za(typename A::T *dst, const typename A::T *src, long lane_stride,
-                             size_t full, size_t valid) __arm_streaming __arm_inout("za") {
-    size_t d = 0;
-    za_transpose<A, A::kTile == 32 ? 2 : 4>(d, (uint8_t *)dst, (const uint8_t *)src,
-                                            lane_stride * (long)sizeof(typename A::T), full, valid);
 }
 
 template <class A>
@@ -320,7 +311,10 @@ __arm_locally_streaming __arm_new("za")
     constexpr size_t L = A::kTile;
     for (size_t b = b0; b < b1; b++, dst += per_band) {
         size_t l0 = b * L, v = l0 < lanes ? (lanes - l0 < L ? lanes - l0 : L) : 0;
-        pack_band_za<A>(dst, v ? src + (long)l0 * lane_stride : src, lane_stride, full, v);
+        size_t d = 0;
+        za_transpose<A, L == 32 ? 2 : 4>(d, (uint8_t *)dst,
+                                         (const uint8_t *)(v ? src + (long)l0 * lane_stride : src),
+                                         lane_stride * (long)sizeof(typename A::T), full, v);
     }
 }
 

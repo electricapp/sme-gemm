@@ -60,7 +60,7 @@ static int run_core(size_t m, size_t n, size_t k, double *dst, long dst_cs, long
     if (rhs_cs == 1 && (m_tiles <= 2 || ep_cmul(n, k) <= b_budget)) {
         size_t sc_chunk = 2;
         size_t sc_n = (m_tiles + sc_chunk - 1) / sc_chunk;
-        if (sc_n <= 1 || !gemm_spreads<DA>(m, n, k)) {
+        if (sc_n <= 1 || !gemm_spreads<DA>(m, n, k, ep && ep->n_nodes ? SME_EP_CELL : 0)) {
             double *a_pack =
                 apack_scratch<double>(ep_cmul(ep_cmul(2 * m_tiles, per_tile), sizeof(double)));
             if (a_pack) {
@@ -136,7 +136,7 @@ static int run_packed_core(size_t m, size_t n, size_t k, double *dst, long dst_c
 
     size_t M_CHUNK = 2;
     size_t n_chunks = (m_tiles + M_CHUNK - 1) / M_CHUNK;
-    bool spread = gemm_spreads<DA>(m, n, k);
+    bool spread = gemm_spreads<DA>(m, n, k, ep && ep->n_nodes ? SME_EP_CELL : 0);
     if (m <= GEMV_ROWS_MAX && dst_cs == 1) {
         GemvRows<double> rows;
         if (!gemv_rows(&rows, lhs, lhs_rs, lhs_cs, m, k, apack_scratch<double>)) return -1;

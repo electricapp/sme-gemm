@@ -503,15 +503,17 @@ SME_INLINE void sme_touch(const void *p, size_t bytes) __arm_streaming {
             : "z0", "z1", "z2", "z3", "p8", "cc", "memory");
 }
 
-// Whether to go multi-core. Work is in MACs, plus the traffic at its cost in them:
-// ~96 per cell of C, ~16 per element of A and B. One thread already drives most of
-// its cluster's SME unit, so the bar is high, and flat to ~10% for 2x either way.
-template <class A> static inline bool gemm_spreads(size_t m, size_t n, size_t k) {
+// Whether to go multi-core. Work is in MACs, plus the traffic at its cost in them: ~96
+// per cell of C (i8's cells are 4 bytes at twice the MAC rate), ~16 per element of A
+// and B, and `cell` more where the store does more.
+template <class A> static inline bool gemm_spreads(size_t m, size_t n, size_t k, size_t cell = 0) {
     constexpr size_t kMacs = A::kTile * A::kTile * A::kGroup;
-    constexpr double kWork = kMacs >= 1024 ? 96e6 : kMacs >= 256 ? 48e6 : 24e6;
+    constexpr double kWork = kMacs >= 1024 ? 96e6 : kMacs >= 256 ? 48e6 : 16e6;
+    constexpr double kCell = sizeof(typename A::T) == 1 ? 192 : 96;
     double M = (double)m, N = (double)n, K = (double)k;
-    return M * N * (K + 96) + 16 * (M + N) * K >= kWork;
+    return M * N * (K + kCell + (double)cell) + 16 * (M + N) * K >= kWork;
 }
+#define SME_EP_CELL 64 // an op-graph, a dequant or a row reduction
 
 // Per-thread pack buffers, one per element type and operand per TU. They only grow,
 // and only their own thread resizes them.
